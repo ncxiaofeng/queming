@@ -3,11 +3,16 @@
 /local.properties
 /.idea/
 .DS_Store
+Thumbs.db
 /build
 /app/build
+/dist
 /captures
 .externalNativeBuild
 .cxx
 *.keystore
 *.jks
 *.apk
+*.aab
+*.hprof
+release.keystore

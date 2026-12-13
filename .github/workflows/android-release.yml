@@ -47,15 +47,34 @@ jobs:
             gradle assembleDebug
           fi
 
+      - name: Prepare APK for Distribution
+        run: |
+          mkdir -p dist
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="${GITHUB_SHA::7}"
+          fi
+          if [ -n "$KEYSTORE_FILE" ]; then
+            SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+            OUT="dist/Queming-${VER}-release.apk"
+          else
+            SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            OUT="dist/Queming-${VER}-debug.apk"
+          fi
+          cp "$SRC" "$OUT"
+          (cd dist && sha256sum "$(basename "$OUT")" > SHA256SUMS.txt)
+          ls -lh dist/
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: queming-apk
-          path: app/build/outputs/apk/**/*.apk
+          path: dist/*
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/**/*.apk
+          files: dist/*
           generate_release_notes: true
