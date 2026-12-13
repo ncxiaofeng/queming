@@ -11,8 +11,8 @@ android {
         applicationId = "com.ncxiaofeng.queming"
         minSdk = 24
         targetSdk = 34
-        versionCode = 26
-        versionName = "3.0.2"
+        versionCode = 27
+        versionName = "3.0.3"
     }
 
     androidResources {

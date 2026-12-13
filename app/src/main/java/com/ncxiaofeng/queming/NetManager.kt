@@ -56,7 +56,8 @@ class NetManager(private val activity: Activity) {
     var onChatMessage: ((String, String) -> Unit)? = null
     var onGameAction: ((JSONObject) -> Unit)? = null
     var onPeerJoined: ((String) -> Unit)? = null
-    val isHost: Boolean get() = lanHosting || btServer != null
+    private val clientId: String = UUID.randomUUID().toString()
+    val isHost: Boolean get() = lanHosting || btHosting
     val isOnline: Boolean get() = peers.isNotEmpty()
 
     private var btAdapter: BluetoothAdapter? = null
@@ -65,6 +66,7 @@ class NetManager(private val activity: Activity) {
     private var btOut: OutputStream? = null
     private var btReceiverRegistered = false
     private var pendingBtAction: (() -> Unit)? = null
+    @Volatile private var btHosting = false
 
     private var lanServer: ServerSocket? = null
     private val lanOuts = CopyOnWriteArrayList<OutputStream>()
@@ -240,6 +242,10 @@ class NetManager(private val activity: Activity) {
         toast("正在直连 $ip...")
         thread(isDaemon = true) {
             try {
+                // 作为客户端连入他人房间时，退出本地建房状态避免双房主冲突
+                lanHosting = false
+                try { lanServer?.close() } catch (_: Exception) {}
+                lanServer = null
                 val sock = Socket()
                 sock.connect(InetSocketAddress(ip, LAN_TCP_PORT), 4000)
                 attachLanSocket(sock, false, myName)
@@ -377,10 +383,11 @@ class NetManager(private val activity: Activity) {
                 thread(isDaemon = true) {
                     try {
                         btServer?.close()
+                        btHosting = true
                         btServer = adapter.listenUsingRfcommWithServiceRecord("QueMing", APP_UUID)
                         val client = btServer!!.accept()
                         val peerName = try { client.remoteDevice?.name ?: "蓝牙牌友" } catch (_: SecurityException) { "蓝牙牌友" }
-                        attachBtSocket(client, peerName, myName)
+                        attachBtSocket(client, peerName, myName, asHost = true)
                     } catch (_: Exception) {}
                 }
             } catch (e: Exception) {
@@ -396,10 +403,14 @@ class NetManager(private val activity: Activity) {
                 try {
                     val adapter = btAdapter ?: return@thread
                     if (adapter.isDiscovering) adapter.cancelDiscovery()
+                    // 作为客户端主动连入时，关闭本机蓝牙候客监听，避免双方同时判定为房主导致同步死循环
+                    btHosting = false
+                    try { btServer?.close() } catch (_: Exception) {}
+                    btServer = null
                     val dev = adapter.getRemoteDevice(address)
                     val sock = dev.createRfcommSocketToServiceRecord(APP_UUID)
                     sock.connect()
-                    attachBtSocket(sock, devName, myName)
+                    attachBtSocket(sock, devName, myName, asHost = false)
                 } catch (_: Exception) {
                     toast("连接失败：请确认对方已点击「开启蓝牙候客」")
                 }
@@ -407,11 +418,12 @@ class NetManager(private val activity: Activity) {
         }
     }
 
-    private fun attachBtSocket(sock: BluetoothSocket, peerName: String, myName: String) {
+    private fun attachBtSocket(sock: BluetoothSocket, peerName: String, myName: String, asHost: Boolean) {
         try {
             btSocket?.close()
             btSocket = sock
             btOut = sock.outputStream
+            btHosting = asHost
             mode = "bt"
             if (!peers.contains("🔵 $peerName")) peers.add("🔵 $peerName")
             addLog("蓝牙", "已与 $peerName 建立原生蓝牙直连！")
@@ -450,6 +462,7 @@ class NetManager(private val activity: Activity) {
     }
 
     private fun sendJson(obj: JSONObject) {
+        if (!obj.has("senderId")) obj.put("senderId", clientId)
         val bytes = (obj.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
         thread(isDaemon = true) {
             for (o in lanOuts) {
@@ -464,6 +477,8 @@ class NetManager(private val activity: Activity) {
     private fun handleIncoming(raw: String, myName: String) {
         try {
             val j = JSONObject(raw)
+            // 过滤本机发出后被中继回来的回声包，防止任何协议死循环
+            if (j.optString("senderId") == clientId) return
             val from = j.optString("from", "牌友")
             when (j.optString("type")) {
                 "hello" -> {
@@ -489,10 +504,8 @@ class NetManager(private val activity: Activity) {
                 }
                 "game_action" -> {
                     val payload = j.optJSONObject("payload") ?: return
-                    if (isHost) {
-                        // Host relays authoritative action to all peers
-                        sendJson(j)
-                    }
+                    // 注：局域网多客户端中继已在 attachLanSocket 中排除来源 socket 后完成；
+                    // 蓝牙为点对点直连，严禁把收到的消息再 sendJson 回发给对方，否则会引发无限乒乓同步风暴。
                     activity.runOnUiThread { onGameAction?.invoke(payload) }
                 }
             }
@@ -502,6 +515,7 @@ class NetManager(private val activity: Activity) {
     fun destroy() {
         lanHosting = false
         lanScanning = false
+        btHosting = false
         try { lanServer?.close() } catch (_: Exception) {}
         if (btReceiverRegistered) {
             try { activity.unregisterReceiver(btReceiver) } catch (_: Exception) {}

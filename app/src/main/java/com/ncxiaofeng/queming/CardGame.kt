@@ -702,6 +702,7 @@ class CardTableView(
     private var mingpai = false
     private val playCounts = IntArray(3)
     private var myBombsPlayed = 0
+    private var lastSyncId = 0L
 
     init {
         setPadding(0, 0, 0, 0)
@@ -1537,6 +1538,7 @@ class CardTableView(
         }
         onSendGameAction(JSONObject().apply {
             put("action", "card_sync")
+            put("syncId", System.currentTimeMillis())
             put("mode", mode)
             put("phase", phase)
             put("turn", turn)
@@ -1551,6 +1553,10 @@ class CardTableView(
     fun onRemoteGameAction(obj: JSONObject) {
         when (obj.optString("action")) {
             "card_sync" -> {
+                if (isHost()) return
+                val sid = obj.optLong("syncId", 0L)
+                if (sid > 0L && sid == lastSyncId) return
+                lastSyncId = sid
                 fun dec(arr: JSONArray?): MutableList<PlayingCard> {
                     val out = mutableListOf<PlayingCard>()
                     if (arr != null) {
@@ -1562,6 +1568,7 @@ class CardTableView(
                     return out
                 }
                 stopTimers()
+                selectedIds.clear()
                 mode = obj.optString("mode", mode)
                 hands[0] = dec(obj.optJSONArray("h1"))
                 hands[1] = dec(obj.optJSONArray("h2"))
@@ -1573,6 +1580,11 @@ class CardTableView(
                 landlord = obj.optInt("landlord", -1)
                 phase = obj.optString("phase", "bidding")
                 turn = obj.optInt("turn", 0)
+                tvPrompt.text = when (phase) {
+                    "bidding" -> "请叫地主（可明牌×3翻倍）"
+                    "doubling" -> "请选择是否加倍"
+                    else -> if (turn == 0) "轮到你出牌" else "等待 ${seatName(turn)} 出牌"
+                }
                 onToast("📡 已与房主同步牌局")
                 renderAll()
             }

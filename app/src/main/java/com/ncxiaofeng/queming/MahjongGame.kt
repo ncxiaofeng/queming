@@ -1007,13 +1007,15 @@ class MahjongTableView(
         }
     }
 
+    private var lastSyncId = 0L
+
     fun broadcastDealSnapshot() {
         if (!isMultiplayer() || !isHost()) return
         fun enc(list: List<MjTile>) = JSONArray().apply {
             list.forEach { t -> put(JSONObject().apply { put("id", t.id); put("s", t.suit); put("v", t.v); put("c", t.code) }) }
         }
         onSendGameAction(JSONObject().apply {
-            put("action", "mj_sync"); put("mode", mode); put("phase", phase); put("turn", turn)
+            put("action", "mj_sync"); put("syncId", System.currentTimeMillis()); put("mode", mode); put("phase", phase); put("turn", turn)
             put("wall", enc(wall))
             for (s in 0..3) put("h$s", enc(hands[s]))
         })
@@ -1022,6 +1024,10 @@ class MahjongTableView(
     fun onRemoteGameAction(obj: JSONObject) {
         when (obj.optString("action")) {
             "mj_sync" -> {
+                if (isHost()) return
+                val sid = obj.optLong("syncId", 0L)
+                if (sid > 0L && sid == lastSyncId) return
+                lastSyncId = sid
                 fun dec(arr: JSONArray?): MutableList<MjTile> {
                     val out = mutableListOf<MjTile>()
                     if (arr != null) for (i in 0 until arr.length()) {
