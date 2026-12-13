@@ -3,6 +3,7 @@ package com.ncxiaofeng.queming
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -39,6 +40,7 @@ object ZjhRules {
 class ZjhTableView(
     context: Context,
     private val getNickname: () -> String,
+    private val getCoins: () -> Int = { 10000 },
     private val onBackLobby: () -> Unit = {},
     private val onGameOver: (won: Boolean, desc: String, delta: Int) -> Unit
 ) : LinearLayout(context) {
@@ -53,16 +55,27 @@ class ZjhTableView(
     private var over = false
     private var pendingDealAnim = false
 
+    private val btnMute = TextView(context)
     private val tvRound = TextView(context)
-    private val tvOpp1 = TextView(context)
-    private val tvOpp2 = TextView(context)
+
+    private val tvOpp1Status = TextView(context)
+    private val tvOpp1Bet = TextView(context)
     private val opp1Cards = LinearLayout(context)
+
+    private val tvOpp2Status = TextView(context)
+    private val tvOpp2Bet = TextView(context)
     private val opp2Cards = LinearLayout(context)
+
     private val tvPot = TextView(context)
     private val tvLog = TextView(context)
+
     private val playerCards = LinearLayout(context)
-    private val playerAvatar = AvatarView(context)
     private val tvPlayerType = TextView(context)
+
+    private val playerAvatar = AvatarView(context)
+    private val tvFooterPlayer = TextView(context)
+    private val tvFooterCoins = TextView(context)
+
     private lateinit var btnLook: TextView
     private lateinit var btnCall: TextView
     private lateinit var btnRaise: TextView
@@ -71,91 +84,266 @@ class ZjhTableView(
 
     init {
         orientation = VERTICAL
-        setPadding(context.dp(8), context.dp(8), context.dp(8), context.dp(10))
-        background = context.gradBg(Palette.WOOD_TOP, Palette.WOOD_BOT, 16, 0x66D4AF37, 2)
+        setPadding(0, 0, 0, 0)
+        background = context.gradBg(0xFF145944.toInt(), 0xFF0A3226.toInt(), 0, 0x44D4AF37, 0)
 
-        val felt = LinearLayout(context).apply {
-            orientation = VERTICAL
-            setPadding(context.dp(12), context.dp(8), context.dp(12), context.dp(8))
-            background = context.gradBg(Palette.FELT_TOP, Palette.FELT_BOT, 12, 0x44D4AF37, 1)
+        fun compactBtn(label: String, style: String, spSize: Float, onClick: () -> Unit): TextView =
+            context.makeStyledButton(label, style, spSize, onClick).apply {
+                setPadding(context.dp(9), context.dp(4), context.dp(9), context.dp(4))
+                includeFontPadding = false
+                minHeight = 0
+                minimumHeight = 0
+            }
+
+        // 1. 顶部精简栏：[🏠] [🔊/🔇] [欢乐炸金花] [第 X/10 轮 · 单注 XXX] --- [重开]
+        val topBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(10), context.dp(5), context.dp(10), context.dp(3))
         }
-        addView(felt, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-
-        val topBar = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        tvRound.apply {
-            setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setTypeface(null, Typeface.BOLD)
-            setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(4))
+        val btnHome = compactBtn("🏠", "dark", 11f) { onBackLobby() }
+        btnMute.apply {
+            text = if (SoundFx.muted) "🔇" else "🔊"
+            setTextColor(Palette.GOLD_LIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(context.dp(7), context.dp(4), context.dp(7), context.dp(4))
+            includeFontPadding = false
+            background = context.roundBg(0x66000000, 10, 0x55D4AF37, 1)
+            setOnClickListener {
+                SoundFx.muted = !SoundFx.muted
+                text = if (SoundFx.muted) "🔇" else "🔊"
+            }
+        }
+        val tvTitle = TextView(context).apply {
+            text = "欢乐炸金花"
+            setTextColor(Palette.GOLD_LIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding(context.dp(8), context.dp(3), context.dp(8), context.dp(3))
             background = context.roundBg(Palette.BLACK_ALPHA, 99, 0x66D4AF37, 1)
         }
-        topBar.addView(context.makeStyledButton("🏠", "dark", 11f) { onBackLobby() }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { rightMargin = context.dp(6) })
-        topBar.addView(tvRound)
+        tvRound.apply {
+            setTextColor(0xFFFDE047.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTypeface(null, Typeface.BOLD)
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding(context.dp(8), context.dp(3), context.dp(8), context.dp(3))
+            background = context.roundBg(0x33D4AF37, 99, 0x55D4AF37, 1)
+        }
+        val btnRestart = compactBtn("重开", "dark", 10.5f) { startGame() }
+
+        topBar.addView(btnHome)
+        topBar.addView(btnMute, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
+        topBar.addView(tvTitle, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(6) })
+        topBar.addView(tvRound, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(5) })
         topBar.addView(View(context), LayoutParams(0, 1, 1f))
-        topBar.addView(context.makeStyledButton("新开一局", "dark", 11f) { startGame() })
-        felt.addView(topBar)
+        topBar.addView(btnRestart)
+        addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // Opponents
-        val oppRow = LinearLayout(context).apply { orientation = HORIZONTAL; setPadding(0, context.dp(12), 0, context.dp(12)) }
-        fun makeOppCard(tv: TextView, box: LinearLayout): LinearLayout = LinearLayout(context).apply {
-            orientation = VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(context.dp(8), context.dp(8), context.dp(8), context.dp(8))
-            background = context.roundBg(0x66062018, 12, 0x44D4AF37, 1)
-            tv.setTextColor(Palette.TEXT_MAIN); tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f); tv.gravity = Gravity.CENTER
-            box.orientation = HORIZONTAL; box.gravity = Gravity.CENTER; box.setPadding(0, context.dp(6), 0, 0)
-            addView(tv); addView(box)
+        // 2. 中间三栏牌桌区（weight = 1f）：[龙哥] | [总奖池 + 日志] | [十三妹]
+        val arena = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(4))
         }
-        oppRow.addView(makeOppCard(tvOpp1, opp1Cards), LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = context.dp(5) })
-        oppRow.addView(makeOppCard(tvOpp2, opp2Cards), LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = context.dp(5) })
-        felt.addView(oppRow)
 
-        // Central Pot
-        tvPot.apply {
-            setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f); setTypeface(null, Typeface.BOLD)
+        fun makeOppPanel(
+            name: String,
+            avatarPreset: Int,
+            tvStatus: TextView,
+            tvBet: TextView,
+            cardBox: LinearLayout
+        ): LinearLayout = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(context.dp(8), context.dp(7), context.dp(8), context.dp(7))
+            background = context.roundBg(0x88061F17.toInt(), 12, 0x55D4AF37, 1)
+
+            val header = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            header.addView(AvatarView(context, fixedPresetIdx = avatarPreset), LayoutParams(context.dp(34), context.dp(34)))
+
+            val metaCol = LinearLayout(context).apply {
+                orientation = VERTICAL
+                setPadding(context.dp(7), 0, 0, 0)
+            }
+            val nameRow = LinearLayout(context).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            nameRow.addView(TextView(context).apply {
+                text = name
+                setTextColor(Palette.GOLD_LIGHT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTypeface(null, Typeface.BOLD)
+                includeFontPadding = false
+                isSingleLine = true
+            })
+            tvStatus.apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                setTypeface(null, Typeface.BOLD)
+                includeFontPadding = false
+                isSingleLine = true
+                setPadding(context.dp(5), context.dp(1), context.dp(5), context.dp(1))
+            }
+            nameRow.addView(tvStatus, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(5) })
+
+            tvBet.apply {
+                setTextColor(0xFFFCD34D.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                includeFontPadding = false
+                isSingleLine = true
+                setPadding(0, context.dp(3), 0, 0)
+            }
+            metaCol.addView(nameRow)
+            metaCol.addView(tvBet)
+            header.addView(metaCol)
+            addView(header)
+
+            cardBox.apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(0, context.dp(6), 0, 0)
+            }
+            addView(cardBox)
+        }
+
+        val leftOpp = makeOppPanel("龙哥", 2, tvOpp1Status, tvOpp1Bet, opp1Cards)
+        val rightOpp = makeOppPanel("十三妹", 10, tvOpp2Status, tvOpp2Bet, opp2Cards)
+
+        val centerCol = LinearLayout(context).apply {
+            orientation = VERTICAL
             gravity = Gravity.CENTER
-            setPadding(context.dp(20), context.dp(10), context.dp(20), context.dp(10))
-            background = context.roundBg(0x77000000, 14, Palette.GOLD_MAIN, 2)
+            setPadding(context.dp(8), 0, context.dp(8), 0)
         }
-        felt.addView(tvPot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL })
-
+        tvPot.apply {
+            setTextColor(0xFFFEF08A.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding(context.dp(16), context.dp(8), context.dp(16), context.dp(8))
+            background = context.gradBg(0xAA3D240B.toInt(), 0xAA1D1105.toInt(), 14, Palette.GOLD_MAIN, 2)
+        }
         tvLog.apply {
-            setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); gravity = Gravity.CENTER
-            setPadding(context.dp(12), context.dp(6), context.dp(12), context.dp(10))
+            setTextColor(Palette.TEXT_MAIN)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(4))
+            background = context.roundBg(0x66000000, 99, 0x44D4AF37, 1)
         }
-        felt.addView(tvLog)
+        centerCol.addView(tvPot, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        centerCol.addView(tvLog, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(7) })
 
-        // Player cards
-        playerCards.apply { orientation = HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, context.dp(4), 0, context.dp(6)) }
-        felt.addView(playerCards)
+        arena.addView(leftOpp, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        arena.addView(centerCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.15f))
+        arena.addView(rightOpp, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        addView(arena, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
-        val playerMeta = LinearLayout(context).apply {
-            orientation = HORIZONTAL; gravity = Gravity.CENTER
-            setPadding(0, 0, 0, context.dp(6))
+        // 3. 玩家手牌与操作区：手牌 + 牌型提示 + 单行紧凑操作按钮
+        val playerZone = LinearLayout(context).apply {
+            orientation = VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(context.dp(10), context.dp(2), context.dp(10), context.dp(5))
         }
-        playerMeta.addView(playerAvatar, LayoutParams(context.dp(24), context.dp(24)))
+        val handRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        playerCards.apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+        }
         tvPlayerType.apply {
-            setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f); setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL; setPadding(context.dp(7), 0, 0, 0)
+            setTextColor(Palette.GOLD_LIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            setPadding(context.dp(10), context.dp(5), context.dp(10), context.dp(5))
+            background = context.roundBg(0x77051E16, 10, 0x66D4AF37, 1)
         }
-        playerMeta.addView(tvPlayerType)
-        felt.addView(playerMeta)
+        handRow.addView(playerCards)
+        handRow.addView(tvPlayerType, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(10) })
+        playerZone.addView(handRow)
 
-        // Action Buttons (single compact landscape row)
-        val rowA = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER; setPadding(0, context.dp(4), 0, 0) }
-        val gap = context.dp(7)
-        btnLook = context.makeStyledButton("👁️ 看牌", "jade", 12f) { look() }
-        btnCall = context.makeStyledButton("跟注", "gold", 12f) { call(false) }
-        btnRaise = context.makeStyledButton("加注 ×2", "gold", 12f) { call(true) }
-        btnCompare = context.makeStyledButton("⚔️ 比牌开牌", "jade", 12f) { showdown(false) }
-        btnFold = context.makeStyledButton("弃牌", "crimson", 12f) { fold() }
+        val actionRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, context.dp(6), 0, 0)
+        }
+        val gap = context.dp(6)
+        btnLook = compactBtn("👁️ 看牌", "jade", 11.5f) { look() }
+        btnCall = compactBtn("跟注 100", "gold", 11.5f) { call(false) }
+        btnRaise = compactBtn("加注 200", "gold", 11.5f) { call(true) }
+        btnCompare = compactBtn("⚔️ 比牌开牌", "jade", 11.5f) { showdown(false) }
+        btnFold = compactBtn("弃牌", "crimson", 11.5f) { fold() }
 
         listOf(btnLook, btnCall, btnRaise, btnCompare, btnFold).forEachIndexed { idx, b ->
-            rowA.addView(b, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { if (idx > 0) leftMargin = gap })
+            b.setPadding(context.dp(11), context.dp(6), context.dp(11), context.dp(6))
+            actionRow.addView(b, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                if (idx > 0) leftMargin = gap
+            })
         }
-        felt.addView(rowA)
+        playerZone.addView(actionRow)
+        addView(playerZone, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // 4. 底部满宽深色金边信息栏：左侧玩家头像+昵称+已下注，中间金豆余额，右侧规则提示
+        val footerBar = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(4))
+            background = context.roundBg(0xCC061913.toInt(), 0, 0x55D4AF37, 1)
+        }
+        footerBar.addView(playerAvatar, LayoutParams(context.dp(24), context.dp(24)))
+        tvFooterPlayer.apply {
+            setTextColor(Palette.GOLD_LIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(null, Typeface.BOLD)
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding(context.dp(6), 0, 0, 0)
+        }
+        tvFooterCoins.apply {
+            setTextColor(0xFFFCD34D.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            includeFontPadding = false
+            isSingleLine = true
+            setPadding(context.dp(10), 0, context.dp(10), 0)
+        }
+        val tvRuleTip = TextView(context).apply {
+            text = "豹子 > 顺金 > 金花 > 顺子 > 对子"
+            setTextColor(Palette.TEXT_SUB)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            includeFontPadding = false
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        footerBar.addView(tvFooterPlayer)
+        footerBar.addView(View(context), LayoutParams(0, 1, 1f))
+        footerBar.addView(tvFooterCoins)
+        footerBar.addView(View(context), LayoutParams(0, 1, 1f))
+        footerBar.addView(tvRuleTip)
+        addView(footerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
 
-    fun refreshProfile() { playerAvatar.refresh(); if (hands[0].isNotEmpty()) renderAll() }
+    fun refreshProfile() {
+        playerAvatar.refresh()
+        if (hands[0].isNotEmpty()) renderAll()
+    }
 
     fun startGame() {
+        btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
         val deck = CardRules.createDeck(false).shuffled()
         hands[0] = deck.subList(0, 3)
         hands[1] = deck.subList(3, 6)
@@ -229,21 +417,49 @@ class ZjhTableView(
         onGameOver(won, desc, delta)
     }
 
-    private fun renderMiniCards(box: LinearLayout, cards: List<PlayingCard>, reveal: Boolean, big: Boolean, animateDeal: Boolean = false, seatOffset: Int = 0) {
+    private fun styleOppStatus(tv: TextView, isFolded: Boolean, isLooked: Boolean) {
+        when {
+            isFolded -> {
+                tv.text = "已弃牌"
+                tv.setTextColor(0xFFFCA5A5.toInt())
+                tv.background = context.roundBg(0x667B141A, 99, 0x88FCA5A5.toInt(), 1)
+            }
+            isLooked -> {
+                tv.text = "已看牌"
+                tv.setTextColor(0xFFFEF08A.toInt())
+                tv.background = context.roundBg(0x44D4AF37, 99, 0x88FACC15.toInt(), 1)
+            }
+            else -> {
+                tv.text = "暗牌"
+                tv.setTextColor(0xFF6EE7B7.toInt())
+                tv.background = context.roundBg(0x55064E3B, 99, 0x666EE7B7, 1)
+            }
+        }
+    }
+
+    private fun renderMiniCards(
+        box: LinearLayout,
+        cards: List<PlayingCard>,
+        reveal: Boolean,
+        big: Boolean,
+        animateDeal: Boolean = false,
+        seatOffset: Int = 0
+    ) {
         box.removeAllViews()
-        val w = context.dp(if (big) 54 else 36)
-        val h = context.dp(if (big) 76 else 50)
+        val w = context.dp(if (big) 50 else 34)
+        val h = context.dp(if (big) 70 else 48)
+        val spacing = context.dp(if (big) 7 else 4)
         val interp = DecelerateInterpolator(1.5f)
         cards.forEachIndexed { idx, c ->
             val v = PlayingCardView(context, c, faceDown = !reveal, compact = !big).apply {
                 elevation = context.dp(if (big) 3 else 1).toFloat()
             }
-            box.addView(v, LayoutParams(w, h).apply { if (idx > 0) leftMargin = context.dp(6) })
+            box.addView(v, LayoutParams(w, h).apply { if (idx > 0) leftMargin = spacing })
             if (animateDeal) {
                 v.alpha = 0f
                 v.scaleX = 0.45f
                 v.scaleY = 0.45f
-                v.translationY = if (big) -context.dp(64).toFloat() else context.dp(50).toFloat()
+                v.translationY = if (big) -context.dp(48).toFloat() else context.dp(36).toFloat()
                 v.rotation = -10f + idx * 10f
                 val delay = (idx * 3 + seatOffset) * 55L
                 v.animate()
@@ -262,21 +478,35 @@ class ZjhTableView(
     }
 
     private fun renderAll() {
-        tvRound.text = "欢乐炸金花 · 第 ${minOf(10, round)}/10 轮"
-        tvOpp1.text = "🎩 龙哥 (${if (folded[1]) "已弃" else if (looked[1]) "已看" else "闷牌"})\n下注 ${bets[1]}"
-        tvOpp2.text = "💃 十三妹 (${if (folded[2]) "已弃" else if (looked[2]) "已看" else "闷牌"})\n下注 ${bets[2]}"
-        tvPot.text = "🪙 奖池 $pot\n单注 $unitBet"
+        tvRound.text = "第 ${minOf(10, round)}/10 轮 · 单注 $unitBet"
+        styleOppStatus(tvOpp1Status, folded[1], looked[1])
+        styleOppStatus(tvOpp2Status, folded[2], looked[2])
+        tvOpp1Bet.text = "已注 ${bets[1]}"
+        tvOpp2Bet.text = "已注 ${bets[2]}"
+        tvPot.text = "💰 总奖池 $pot"
+
         val runDeal = pendingDealAnim
         pendingDealAnim = false
         renderMiniCards(opp1Cards, hands[1], over, false, runDeal, 1)
         renderMiniCards(opp2Cards, hands[2], over, false, runDeal, 2)
         renderMiniCards(playerCards, hands[0], looked[0] || over, true, runDeal, 0)
 
+        val callCost = if (looked[0]) unitBet * 2 else unitBet
+        val nextUnit = minOf(800, unitBet * 2)
+        val raiseCost = if (looked[0]) nextUnit * 2 else nextUnit
+
         tvPlayerType.text = if (looked[0] || over) {
-            "你的牌型：${ZjhRules.eval(hands[0]).name}（已下注 ${bets[0]}）"
+            "当前牌型\n${ZjhRules.eval(hands[0]).name}"
         } else {
-            "暗牌中 · 已下注 ${bets[0]}（闷跟 $unitBet）"
+            "暗牌闷打\n闷跟 $unitBet"
         }
+
+        btnCall.text = "跟注 $callCost"
+        btnRaise.text = "加注 $raiseCost"
+
+        tvFooterPlayer.text = "${getNickname()} · 已注 ${bets[0]}"
+        tvFooterCoins.text = "🪙 %,d".format(getCoins())
+
         btnLook.setEnabledStyled(!looked[0] && !over)
         btnCall.setEnabledStyled(!over)
         btnRaise.setEnabledStyled(!over)

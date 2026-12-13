@@ -801,18 +801,21 @@ class CardTableView(
         val leftRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.START or Gravity.CENTER_VERTICAL; clipChildren = false }
         val leftBadge = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            minimumWidth = context.dp(82)
             setPadding(context.dp(6), context.dp(5), context.dp(6), context.dp(5))
             background = context.roundBg(0x99071F17.toInt(), 10, 0x66D4AF37, 1)
         }
         leftBadge.addView(AvatarView(context, fixedPresetIdx = 3), LinearLayout.LayoutParams(context.dp(34), context.dp(34)))
         tvLeftInfo.apply {
             setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f); gravity = Gravity.CENTER
-            includeFontPadding = false; setPadding(0, context.dp(3), 0, 0)
+            includeFontPadding = false; maxLines = 4
+            setLineSpacing(context.dp(1).toFloat(), 1f)
+            setPadding(0, context.dp(3), 0, 0)
         }
-        leftBadge.addView(tvLeftInfo)
+        leftBadge.addView(tvLeftInfo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         leftPlayedBox.apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.START or Gravity.CENTER_VERTICAL; minimumHeight = context.dp(52) }
-        leftRow.addView(leftBadge)
-        leftRow.addView(leftPlayedBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(8) })
+        leftRow.addView(leftBadge, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        leftRow.addView(leftPlayedBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = context.dp(6) })
 
         // Center Trick Area
         val centerCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; clipChildren = false }
@@ -839,18 +842,21 @@ class CardTableView(
         val rightRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL; clipChildren = false }
         val rightBadge = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            minimumWidth = context.dp(82)
             setPadding(context.dp(6), context.dp(5), context.dp(6), context.dp(5))
             background = context.roundBg(0x99071F17.toInt(), 10, 0x66D4AF37, 1)
         }
         rightBadge.addView(AvatarView(context, fixedPresetIdx = 0), LinearLayout.LayoutParams(context.dp(34), context.dp(34)))
         tvRightInfo.apply {
             setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f); gravity = Gravity.CENTER
-            includeFontPadding = false; setPadding(0, context.dp(3), 0, 0)
+            includeFontPadding = false; maxLines = 4
+            setLineSpacing(context.dp(1).toFloat(), 1f)
+            setPadding(0, context.dp(3), 0, 0)
         }
-        rightBadge.addView(tvRightInfo)
+        rightBadge.addView(tvRightInfo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         rightPlayedBox.apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL; minimumHeight = context.dp(52) }
-        rightRow.addView(rightPlayedBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = context.dp(8) })
-        rightRow.addView(rightBadge)
+        rightRow.addView(rightPlayedBox, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = context.dp(6) })
+        rightRow.addView(rightBadge, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         arena.addView(leftRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.05f))
         arena.addView(centerCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.3f))
@@ -1720,13 +1726,14 @@ class CardTableView(
             }
         }
 
-        val lRole = if (landlord == 2) " [地主]" else ""
-        val rRole = if (landlord == 1) " [地主]" else ""
+        val lRole = if (landlord == 2) "\n[地主]" else ""
+        val rRole = if (landlord == 1) "\n[地主]" else ""
         val bRole = if (landlord == 0) " [地主]" else ""
-                fun warn(sz: Int) = if (phase == "playing" && sz == 1) " 🔥报单" else if (phase == "playing" && sz == 2) " ⚠️报双" else ""
-        tvLeftInfo.text = "${seatName(2)}$lRole\n余 ${hands[2].size} 张${warn(hands[2].size)}"
-        tvRightInfo.text = "${seatName(1)}$rRole\n余 ${hands[1].size} 张${warn(hands[1].size)}"
-        tvBottomInfo.text = "${seatName(0)}$bRole · 余牌 ${hands[0].size}${warn(hands[0].size)}"
+        fun warnInline(sz: Int) = if (phase == "playing" && sz == 1) " 🔥报单" else if (phase == "playing" && sz == 2) " ⚠️报双" else ""
+        fun warnLine(sz: Int) = if (phase == "playing" && sz == 1) "\n🔥报单" else if (phase == "playing" && sz == 2) "\n⚠️报双" else ""
+        tvLeftInfo.text = "${seatName(2)}$lRole\n余 ${hands[2].size} 张${warnLine(hands[2].size)}"
+        tvRightInfo.text = "${seatName(1)}$rRole\n余 ${hands[1].size} 张${warnLine(hands[1].size)}"
+        tvBottomInfo.text = "${seatName(0)}$bRole · 余牌 ${hands[0].size}${warnInline(hands[0].size)}"
         tvFooterCoins.text = "🪙 %,d  ·  倍 %d".format(getCoins(), multiplier)
         updateCounterBar()
 

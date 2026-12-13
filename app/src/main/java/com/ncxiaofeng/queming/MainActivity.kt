@@ -15,6 +15,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -60,6 +61,7 @@ class MainActivity : Activity() {
 
     // Active Net dialog live refresh callback
     private var netDialogRefresh: (() -> Unit)? = null
+    private var gameOverDialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -152,6 +154,7 @@ class MainActivity : Activity() {
         zjhTable = ZjhTableView(
             this,
             getNickname = { nickname },
+            getCoins = { coins },
             onBackLobby = { showLobby() },
             onGameOver = { won, desc, delta -> handleGameOver(won, desc, delta) }
         )
@@ -456,7 +459,17 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun detachView(v: View) {
+        (v.parent as? ViewGroup)?.removeView(v)
+    }
+
+    private fun dismissGameOverDialog() {
+        gameOverDialog?.dismiss()
+        gameOverDialog = null
+    }
+
     private fun showLobby() {
+        dismissGameOverDialog()
         cardTable.stopTimers()
         mjTable.stopTimers()
         currentMode = null
@@ -464,9 +477,13 @@ class MainActivity : Activity() {
         topHeader.visibility = View.VISIBLE
         btnBackLobby.visibility = View.GONE
         setImmersiveFullscreen(false)
+        detachView(cardTable)
+        detachView(mjTable)
+        detachView(zjhTable)
         gameHost.removeAllViews()
         gameHost.visibility = View.GONE
         contentScroll.visibility = View.VISIBLE
+        detachView(lobbyView)
         contentContainer.removeAllViews()
         contentContainer.addView(lobbyView)
         contentScroll.scrollTo(0, 0)
@@ -481,31 +498,46 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun launchGame(modeId: String) {
-        checkBankruptcyRelief()
-        currentMode = modeId
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        topHeader.visibility = View.GONE
-        btnBackLobby.visibility = View.VISIBLE
-        setImmersiveFullscreen(true)
-        contentScroll.visibility = View.GONE
-        gameHost.visibility = View.VISIBLE
-        gameHost.removeAllViews()
-        val fullLp = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+    private fun targetTableFor(modeId: String): View = when {
+        modeId.startsWith("ddz-") || modeId == "pdk-classic" -> cardTable
+        modeId.startsWith("mj-") -> mjTable
+        else -> zjhTable
+    }
+
+    private fun startTableFor(modeId: String) {
         when {
-            modeId.startsWith("ddz-") || modeId == "pdk-classic" -> {
-                gameHost.addView(cardTable, fullLp)
-                cardTable.startGame(modeId)
-            }
-            modeId.startsWith("mj-") -> {
-                gameHost.addView(mjTable, fullLp)
-                mjTable.startGame(modeId)
-            }
-            else -> {
-                gameHost.addView(ScrollView(this).apply { isFillViewport = true; addView(zjhTable) }, fullLp)
-                zjhTable.startGame()
-            }
+            modeId.startsWith("ddz-") || modeId == "pdk-classic" -> cardTable.startGame(modeId)
+            modeId.startsWith("mj-") -> mjTable.startGame(modeId)
+            else -> zjhTable.startGame()
         }
+    }
+
+    private fun launchGame(modeId: String) {
+        dismissGameOverDialog()
+        checkBankruptcyRelief()
+        cardTable.stopTimers()
+        mjTable.stopTimers()
+        currentMode = modeId
+        val targetView = targetTableFor(modeId)
+        val alreadyMounted = gameHost.visibility == View.VISIBLE && targetView.parent === gameHost && gameHost.childCount == 1
+        if (!alreadyMounted) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            topHeader.visibility = View.GONE
+            btnBackLobby.visibility = View.VISIBLE
+            setImmersiveFullscreen(true)
+            contentScroll.visibility = View.GONE
+            gameHost.visibility = View.VISIBLE
+            detachView(cardTable)
+            detachView(mjTable)
+            detachView(zjhTable)
+            gameHost.removeAllViews()
+            val fullLp = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            gameHost.addView(targetView, fullLp)
+        }
+        startTableFor(modeId)
     }
 
     private fun handleGameOver(won: Boolean, desc: String, delta: Int) {
@@ -519,11 +551,27 @@ class MainActivity : Activity() {
             "\n\n🎁 触发破产保护：已自动发放 +3,000 救济金豆！"
         } else ""
         val sign = if (delta >= 0) "+" else ""
-        AlertDialog.Builder(this)
+        dismissGameOverDialog()
+        gameOverDialog = AlertDialog.Builder(this)
             .setTitle(if (won) "🏆 大获全胜！" else if (delta == 0) "🤝 和气流局" else "🍵 惜败一筹")
             .setMessage("$desc\n\n本局金豆变化：$sign$delta$reliefNote")
-            .setPositiveButton("再来一局") { _, _ -> currentMode?.let { launchGame(it) } }
-            .setNegativeButton("返回大厅") { _, _ -> showLobby() }
+            .setPositiveButton("再来一局") { _, _ ->
+                gameOverDialog = null
+                val mode = currentMode ?: return@setPositiveButton
+                val targetView = targetTableFor(mode)
+                if (gameHost.visibility == View.VISIBLE && targetView.parent === gameHost) {
+                    checkBankruptcyRelief()
+                    cardTable.stopTimers()
+                    mjTable.stopTimers()
+                    startTableFor(mode)
+                } else {
+                    launchGame(mode)
+                }
+            }
+            .setNegativeButton("返回大厅") { _, _ ->
+                gameOverDialog = null
+                showLobby()
+            }
             .setCancelable(false)
             .show()
     }
