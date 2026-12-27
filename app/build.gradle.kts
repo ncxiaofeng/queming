@@ -11,8 +11,8 @@ android {
         applicationId = "com.ncxiaofeng.queming"
         minSdk = 24
         targetSdk = 35
-        versionCode = 28
-        versionName = "3.1.0"
+        versionCode = 29
+        versionName = "3.2.0"
     }
 
     androidResources {
@@ -34,7 +34,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             val ksPath = System.getenv("KEYSTORE_FILE")
             if (!ksPath.isNullOrBlank()) {
                 signingConfig = signingConfigs.getByName("release")

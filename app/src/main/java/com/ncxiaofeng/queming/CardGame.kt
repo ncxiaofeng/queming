@@ -621,7 +621,7 @@ class SingleRowHandView(
                     val idx = hitIndex(event.x)
                     if (idx >= 0 && idx != dragCurIdx) {
                         dragCurIdx = idx
-                        SoundFx.card()
+                        SoundFx.slideStep(kotlin.math.abs(dragCurIdx - dragStartIdx))
                         updateDragHighlight()
                     }
                     return true
@@ -727,6 +727,7 @@ class CardTableView(
     private var clockRunnable: Runnable? = null
     private var mingpai = false
     private val playCounts = IntArray(3)
+    private val pdkBombCounts = IntArray(3)
     private var myBombsPlayed = 0
     private var lastSyncId = 0L
     private var lastBidScore = 0
@@ -1053,7 +1054,11 @@ class CardTableView(
                     phase == "doubling" && turn == 0 -> if (onlineClient) requestDouble(1) else chooseDouble(1)
                     phase == "playing" && turn == 0 && !isDealing -> {
                         val prev = if (lastPlayer == 0) null else lastCombo
-                        val move = if (prev == null) CardRules.findSmartMove(hands[0], null, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size)) else null
+                        val move = if (mode == "pdk-classic") {
+                            PdkRules.findMandatoryMove(hands[0], prev, firstPdk, hands[1].size)
+                        } else if (prev == null) {
+                            CardRules.findSmartMove(hands[0], null, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+                        } else null
                         selectedIds.clear()
                         if (onlineClient) requestPlay(move ?: emptyList())
                         else executePlay(0, move ?: emptyList())
@@ -1091,7 +1096,7 @@ class CardTableView(
         lastCombo = null; lastPlayer = -1; passCount = 0
         for (i in 0..2) { playedCards[i] = null; passedFlags[i] = false }
         laiziRank = null; firstPdk = false
-        mingpai = false; playCounts.fill(0); myBombsPlayed = 0
+        mingpai = false; playCounts.fill(0); pdkBombCounts.fill(0); myBombsPlayed = 0
         isDealing = true; triggerDropIds = emptySet(); seenCounts.fill(0)
         if (autoPlay) toggleAutoPlay(false)
 
@@ -1119,20 +1124,18 @@ class CardTableView(
         }
 
         if (isPdk) {
-            val deck = CardRules.createDeck(false).filter {
-                !(it.rank == 15 && it.suit != "♠") && !(it.rank == 14 && it.suit == "♠")
-            }.shuffled().toMutableList()
+            val deck = PdkRules.createDeck().shuffled().toMutableList()
             hands[0] = CardRules.sortCards(deck.subList(0, 16).toMutableList())
             hands[1] = CardRules.sortCards(deck.subList(16, 32).toMutableList())
             hands[2] = CardRules.sortCards(deck.subList(32, 48).toMutableList())
             dipai = emptyList(); phase = "playing"; firstPdk = true
-            turn = hands.indexOfFirst { h -> h.any { it.rank == 3 && it.suit == "♥" } }.let { if (it < 0) 0 else it }
+            turn = hands.indexOfFirst { PdkRules.hasSpadeThree(it) }.let { if (it < 0) 0 else it }
             tvPrompt.text = "正在发牌..."
             renderAll()
             runOneByOneDeal {
                 if (isOnline() && isHost()) broadcastDealSnapshot()
                 scheduleNextTurn()
-                if (turn == 0) tvPrompt.text = "你持有红桃3，滑动或点击选牌出牌！"
+                if (turn == 0) tvPrompt.text = "你持有黑桃3，滑动或点击选牌出牌！"
             }
         } else {
             val deck = if (modeId == "ddz-noshuffle") {
@@ -1515,7 +1518,11 @@ class CardTableView(
     private fun playerHint() {
         if (phase != "playing" || turn != 0 || isDealing) return
         val prev = if (lastPlayer == 0) null else lastCombo
-        val move = CardRules.findSmartMove(hands[0], prev, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+        val move = if (mode == "pdk-classic") {
+            PdkRules.findMandatoryMove(hands[0], prev, firstPdk, hands[1].size)
+        } else {
+            CardRules.findSmartMove(hands[0], prev, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+        }
         selectedIds.clear()
         if (move != null) {
             move.forEach { selectedIds.add(it.id) }
@@ -1529,7 +1536,7 @@ class CardTableView(
     private fun playerPass() {
         if (phase != "playing" || turn != 0 || isDealing) return
         if (lastCombo == null || lastPlayer == 0) { onToast("你是先手，必须出牌"); return }
-        if (mode == "pdk-classic" && CardRules.findBestMove(hands[0], lastCombo, null, false) != null) {
+        if (mode == "pdk-classic" && PdkRules.findMandatoryMove(hands[0], lastCombo, false, hands[1].size) != null) {
             onToast("跑得快规则：有牌必管！可点「提示」"); return
         }
         selectedIds.clear()
@@ -1540,11 +1547,27 @@ class CardTableView(
         if (phase != "playing" || turn != 0 || isDealing) return
         val picked = hands[0].filter { selectedIds.contains(it.id) }
         if (picked.isEmpty()) { onToast("请点击或滑动选牌"); return }
-        if (firstPdk && picked.none { it.rank == 3 && it.suit == "♥" }) { onToast("跑得快首轮必须包含红桃3"); return }
-        val combo = CardRules.analyzeCombo(picked, laiziRank)
-        if (combo == null) { onToast("当前所选牌型不合法"); return }
+        val isPdk = mode == "pdk-classic"
+        if (isPdk) {
+            if (firstPdk && !PdkRules.hasSpadeThree(picked)) { onToast("跑得快首轮必须包含黑桃3"); return }
+        } else if (firstPdk && picked.none { it.rank == 3 && it.suit == "♥" }) {
+            onToast("跑得快首轮必须包含红桃3"); return
+        }
+        val combo = if (isPdk) PdkRules.analyzeCombo(picked, hands[0].size) else CardRules.analyzeCombo(picked, laiziRank)
+        if (combo == null) {
+            if (isPdk && PdkRules.analyzeCombo(picked, picked.size) != null) {
+                onToast("跑得快平时须出三带二（仅最后一手可少带）")
+            } else {
+                onToast("当前所选牌型不合法")
+            }
+            return
+        }
         val prev = if (lastPlayer == 0) null else lastCombo
-        if (!CardRules.canBeat(combo, prev)) { onToast("所选牌型无法大过上家"); return }
+        val beats = if (isPdk) PdkRules.canBeat(combo, prev) else CardRules.canBeat(combo, prev)
+        if (!beats) { onToast("所选牌型无法大过上家"); return }
+        if (isPdk && PdkRules.violatesSingleGuard(picked, hands[0], hands[1].size)) {
+            onToast("下家报单，出单张必须顶大！"); return
+        }
         selectedIds.clear()
         if (isOnline() && !isHost()) requestPlay(picked) else executePlay(0, picked, combo)
     }
@@ -1562,7 +1585,8 @@ class CardTableView(
             SoundFx.card()
             VoiceEngine.playPass(seat)
         } else {
-            val combo = pre ?: CardRules.analyzeCombo(cards, laiziRank)!!
+            val isPdk = mode == "pdk-classic"
+            val combo = pre ?: (if (isPdk) PdkRules.analyzeCombo(cards, hands[seat].size) else CardRules.analyzeCombo(cards, laiziRank))!!
             val ids = cards.map { it.id }.toSet()
             hands[seat].removeAll { it.id in ids }
             cards.forEach { if (it.rank in 3..17) seenCounts[it.rank]++ }
@@ -1571,10 +1595,11 @@ class CardTableView(
 
             playCounts[seat]++
             if (combo.type == "bomb" || combo.type == "rocket") {
-                multiplier *= 2; SoundFx.bomb(); showBanner(combo.label)
+                if (isPdk) pdkBombCounts[seat]++ else multiplier *= 2
+                SoundFx.bomb(); showBanner(combo.label)
                 burstFx.playBombExplosion(); TableFx.vibrate(context, true)
                 if (seat == 0) myBombsPlayed++
-            } else if (combo.type in listOf("straight", "pairStraight", "plane", "plane1")) {
+            } else if (combo.type in listOf("straight", "pairStraight", "plane", "plane1", "plane2", "planeTail")) {
                 SoundFx.card(); showBanner(combo.label)
                 burstFx.playStraightStreak(combo.label); TableFx.vibrate(context, false)
             } else SoundFx.card()
@@ -1629,7 +1654,11 @@ class CardTableView(
     private fun runAutoPlayTurn() {
         if (!autoPlay || phase != "playing" || turn != 0 || isDealing) return
         val prev = if (lastPlayer == 0) null else lastCombo
-        val move = CardRules.findSmartMove(hands[0], prev, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+        val move = if (mode == "pdk-classic") {
+            PdkRules.findMandatoryMove(hands[0], prev, firstPdk, hands[1].size)
+        } else {
+            CardRules.findSmartMove(hands[0], prev, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+        }
         selectedIds.clear()
         if (isOnline() && !isHost()) requestPlay(move ?: emptyList()) else executePlay(0, move ?: emptyList())
     }
@@ -1718,7 +1747,11 @@ class CardTableView(
         if (isOnline() && (!isHost() || !OnlineSeatMapper.isHostAiSeat(turn, isHost(), 3))) return
         val seat = turn
         val prev = if (lastPlayer == seat) null else lastCombo
-        val move = CardRules.findSmartMove(hands[seat], prev, laiziRank, firstPdk, seat, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+        val move = if (mode == "pdk-classic") {
+            PdkRules.findMandatoryMove(hands[seat], prev, firstPdk, hands[(seat + 1) % 3].size)
+        } else {
+            CardRules.findSmartMove(hands[seat], prev, laiziRank, firstPdk, seat, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
+        }
         executePlay(seat, move ?: emptyList())
     }
 
@@ -1750,6 +1783,7 @@ class CardTableView(
             put("p2", enc(playedCards[2] ?: emptyList()))
             put("passed", JSONArray().apply { for (s in 0..2) put(passedFlags[s]) })
             put("playCounts", JSONArray().apply { for (s in 0..2) put(playCounts[s]) })
+            if (mode == "pdk-classic") put("pdkBombs", JSONArray().apply { pdkBombCounts.forEach { put(it) } })
             // 叫分/加倍权威状态（均为房主绝对席位），确保双端按钮禁用、倒计时、轮次提示与底牌亮出一致
             put("bidStartSeat", flow.startSeat)
             put("highestBid", flow.highestBid)
@@ -1791,16 +1825,30 @@ class CardTableView(
         val picked = hands[reqSeat].filter { it.id in ids }
         val prev = if (lastPlayer == reqSeat) null else lastCombo
         val handSizes = intArrayOf(hands[0].size, hands[1].size, hands[2].size)
-        val fallbackMove = CardRules.findSmartMove(hands[reqSeat], prev, laiziRank, firstPdk, reqSeat, landlord, lastPlayer, handSizes)
+        val isPdk = mode == "pdk-classic"
+        val nextSize = hands[(reqSeat + 1) % 3].size
+        val fallbackMove = if (isPdk) {
+            PdkRules.findMandatoryMove(hands[reqSeat], prev, firstPdk, nextSize)
+        } else {
+            CardRules.findSmartMove(hands[reqSeat], prev, laiziRank, firstPdk, reqSeat, landlord, lastPlayer, handSizes)
+        }
         if (picked.isEmpty()) {
             val canPass = lastCombo != null && lastPlayer != reqSeat &&
-                !(mode == "pdk-classic" && CardRules.findBestMove(hands[reqSeat], lastCombo, null, false) != null)
+                (!isPdk || PdkRules.findMandatoryMove(hands[reqSeat], lastCombo, false, nextSize) == null)
             if (canPass) executePlay(reqSeat, emptyList(), fromRemote = true)
             else executePlay(reqSeat, fallbackMove ?: listOf(hands[reqSeat].first()), fromRemote = true)
             return
         }
-        val combo = CardRules.analyzeCombo(picked, laiziRank)
-        if (combo == null || !CardRules.canBeat(combo, prev) || (firstPdk && picked.none { it.rank == 3 && it.suit == "♥" })) {
+        val combo = if (isPdk) PdkRules.analyzeCombo(picked, hands[reqSeat].size) else CardRules.analyzeCombo(picked, laiziRank)
+        val legal = combo != null &&
+            (if (isPdk) PdkRules.canBeat(combo, prev) else CardRules.canBeat(combo, prev)) &&
+            (if (isPdk) {
+                (!firstPdk || PdkRules.hasSpadeThree(picked)) &&
+                    !PdkRules.violatesSingleGuard(picked, hands[reqSeat], nextSize)
+            } else {
+                (!firstPdk || picked.any { it.rank == 3 && it.suit == "♥" })
+            })
+        if (!legal) {
             onToast("远端出牌不合法，已按最小可出牌代打")
             executePlay(reqSeat, fallbackMove ?: emptyList(), fromRemote = true)
         } else {
@@ -1846,6 +1894,11 @@ class CardTableView(
             passedFlags[mapSeat(h)] = passed?.optBoolean(h) ?: false
             if (counts != null) playCounts[mapSeat(h)] = counts.optInt(h, playCounts[mapSeat(h)])
         }
+        if (mode == "pdk-classic") {
+            obj.optJSONArray("pdkBombs")?.let { arr ->
+                for (h in 0..2) pdkBombCounts[mapSeat(h)] = arr.optInt(h, 0)
+            }
+        }
         seenCounts.fill(0)
         for (s in 0..2) playedCards[s]?.forEach { if (it.rank in 3..17) seenCounts[it.rank]++ }
         val hostSeatBids = IntArray(3) { -1 }
@@ -1873,7 +1926,10 @@ class CardTableView(
         ))
         lastPlayer = mapSeat(obj.optInt("lastPlayer", -1))
         isDealing = false
-        lastCombo = if (lastPlayer in 0..2) playedCards[lastPlayer]?.let { CardRules.analyzeCombo(it, laiziRank) } else null
+        lastCombo = if (lastPlayer in 0..2) playedCards[lastPlayer]?.let { played ->
+            if (mode == "pdk-classic") PdkRules.analyzeCombo(played, hands[lastPlayer].size + played.size)
+            else CardRules.analyzeCombo(played, laiziRank)
+        } else null
         passCount = obj.optInt("passCount", 0)
         renderAll()
         if (isFirstSync) onToast("📡 已与房主同步牌局")
@@ -1900,10 +1956,25 @@ class CardTableView(
         val isPdk = mode == "pdk-classic"
         val won: Boolean
         var desc: String
+        var delta: Int
         var wasSpring = false
         if (isPdk) {
             won = winnerSeat == 0
-            desc = if (won) "你率先出完手牌，拿下本局！" else "${seatName(winnerSeat)} 率先出完手牌。"
+            val settlement = PdkRules.calcSettlement(
+                winnerSeat = winnerSeat,
+                handSizes = intArrayOf(hands[0].size, hands[1].size, hands[2].size),
+                baseScore = baseScore,
+                bombCounts = pdkBombCounts
+            )
+            delta = settlement.seatDeltas[0]
+            val remainSummary = (0..2).joinToString(" · ") { s ->
+                val shutoutTag = if (s in settlement.shutoutSeats) " 🔒全关翻倍" else ""
+                "${seatName(s)} 余 ${hands[s].size} 张$shutoutTag"
+            }
+            val bombTotal = pdkBombCounts.sum()
+            val bombSummary = if (bombTotal > 0) " · 💥炸弹 $bombTotal 次现结" else ""
+            val headline = if (won) "你率先出完手牌，拿下本局！" else "${seatName(winnerSeat)} 率先出完手牌。"
+            desc = "$headline $remainSummary$bombSummary"
         } else {
             val lWon = winnerSeat == landlord
             val isSpring = lWon && (0..2).filter { it != landlord }.all { playCounts[it] == 0 }
@@ -1920,13 +1991,13 @@ class CardTableView(
             won = (landlord == 0 && lWon) || (landlord != 0 && !lWon)
             val springSuffix = if (isSpring) " · 🌸春天翻倍" else if (isAntiSpring) " · ⚡反春天翻倍" else ""
             desc = if (lWon) "地主 ${seatName(landlord)} 获胜（${multiplier}倍$springSuffix）" else "农民联手获胜（${multiplier}倍$springSuffix）"
+            delta = baseScore * multiplier * if (won) 1 else -1
         }
         if (isOnline() && isHost()) {
             // 结算倍数确定后广播最终权威快照，确保双端地主/倍数/胜负完全一致
             broadcastDealSnapshot()
         }
         renderAll()
-        val delta = baseScore * multiplier * if (won) 1 else -1
         StatsStore.recordGame(context, mode, won, multiplier, wasSpring, false, myBombsPlayed)
         if (won) SoundFx.win() else SoundFx.lose()
         onGameOver(won, desc, delta)
@@ -2012,11 +2083,20 @@ class CardTableView(
             }
         } else if (phase == "playing" && turn == 0) {
             val picked = hands[0].filter { it.id in selectedIds }
-            val combo = CardRules.analyzeCombo(picked, laiziRank)
+            val isPdk = mode == "pdk-classic"
+            val combo = if (isPdk) PdkRules.analyzeCombo(picked, hands[0].size) else CardRules.analyzeCombo(picked, laiziRank)
             val prev = if (lastPlayer == 0) null else lastCombo
-            val validPlay = combo != null && CardRules.canBeat(combo, prev) && (!firstPdk || picked.any { it.rank == 3 && it.suit == "♥" })
+            val validPlay = if (isPdk) {
+                combo != null && PdkRules.canBeat(combo, prev) &&
+                    (!firstPdk || PdkRules.hasSpadeThree(picked)) &&
+                    !PdkRules.violatesSingleGuard(picked, hands[0], hands[1].size)
+            } else {
+                combo != null && CardRules.canBeat(combo, prev) && (!firstPdk || picked.any { it.rank == 3 && it.suit == "♥" })
+            }
 
-            val canPass = lastCombo != null && lastPlayer != 0
+            val mustBeat = isPdk && lastCombo != null && lastPlayer != 0 &&
+                PdkRules.findMandatoryMove(hands[0], lastCombo, false, hands[1].size) != null
+            val canPass = lastCombo != null && lastPlayer != 0 && !mustBeat
             val bPass = context.makeStyledButton("不出", "crimson", 12f) { playerPass() }.apply { setEnabledStyled(canPass) }
             val bHint = context.makeStyledButton("💡 提示", "jade", 12f) { playerHint() }
             val bClear = context.makeStyledButton("重选", "dark", 12f) { selectedIds.clear(); refreshSelectionUI() }.apply { setEnabledStyled(selectedIds.isNotEmpty()) }

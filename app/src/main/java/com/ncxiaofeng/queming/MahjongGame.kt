@@ -255,12 +255,24 @@ class MahjongTableView(
     private var turn = 0
     private var phase = "idle"
     private var selectedId: Int? = null
+    // 四枚交互减负快捷开关（仅影响本局操作，不进入断点协议）
+    private var autoHu = false
+    private var autoMoQie = false
+    private var noClaim = false
+    private var autoPass = false
+    private var lastDrawnTileId = -1
+    private var autoMoQieRunnable: Runnable? = null
+    private val toggleBtns = mutableMapOf<String, TextView>()
     private var pendingTile: MjTile? = null
     private var pendingSeat = -1
     private var pendingCanHu = false
     private var pendingCanPong = false
     private var pendingCanKong = false
     private var pendingChiOptions: List<Pair<MjTile, MjTile>> = emptyList()
+    private var pendingHuSeats: List<Int> = emptyList()
+    private var pendingIsRobKong = false
+    private var pendingKongSeat = -1
+    private var pendingKongCode: String? = null
     private var laiziCode: String? = null
     private val swapSelectedIds = mutableSetOf<Int>()
     private val swapBar = LinearLayout(context)
@@ -324,6 +336,75 @@ class MahjongTableView(
         setPadding(0, 0, 0, 0)
         innerContainer.setPadding(left.coerceAtLeast(0), 0, right.coerceAtLeast(0), 0)
     }
+
+    /** 统一国风金/翡翠高亮态：开启为翡翠底+金边，关闭为暗金底+淡金边。 */
+    private fun refreshToggleBars() {
+        val states = mapOf(
+            "autoHu" to autoHu,
+            "autoMoQie" to autoMoQie,
+            "noClaim" to noClaim,
+            "autoPass" to autoPass
+        )
+        states.forEach { (key, on) ->
+            toggleBtns[key]?.apply {
+                if (on) {
+                    setTextColor(Palette.GOLD_LIGHT)
+                    background = context.gradBg(0xFF1F8E66.toInt(), 0xFF115B40.toInt(), 8, Palette.GOLD_MAIN, 1)
+                } else {
+                    setTextColor(0x99F8E3A3.toInt())
+                    background = context.roundBg(0x77071814.toInt(), 8, 0x55D4AF37, 1)
+                }
+            }
+        }
+    }
+
+    private fun cancelAutoMoQie() {
+        autoMoQieRunnable?.let { handler.removeCallbacks(it) }
+        autoMoQieRunnable = null
+    }
+
+    /** 玩家当前存在可胡或可暗杠/补杠时，摸切不自动打牌。 */
+    private fun playerCanHuOrKong(): Boolean {
+        if (MjRules.canHu(hands[0], que[0], laiziCode)) return true
+        val hasAnKong = hands[0].groupingBy { it.code }.eachCount().entries.any { (c, cnt) ->
+            cnt == 4 && hands[0].firstOrNull { it.code == c }?.suit != que[0]
+        }
+        val hasBuKong = melds[0].any { ml ->
+            ml.type == "pong" && hands[0].any { it.code == ml.tiles.firstOrNull()?.code }
+        }
+        return hasAnKong || hasBuKong
+    }
+
+    private fun scheduleAutoMoQieIfNeeded() {
+        cancelAutoMoQie()
+        if (!autoMoQie || phase != "player_discard" || turn != 0) return
+        val drawnId = lastDrawnTileId
+        if (drawnId < 0 || hands[0].none { it.id == drawnId }) return
+        if (selectedId != null || playerCanHuOrKong()) return
+        val r = Runnable {
+            autoMoQieRunnable = null
+            if (!autoMoQie || phase != "player_discard" || turn != 0 || selectedId != null) return@Runnable
+            if (playerCanHuOrKong()) return@Runnable
+            // 定缺未打完时优先打缺门牌，避免被 discardPlayerTile 拒绝
+            val target = if (que[0] != null && hands[0].any { it.suit == que[0] }) {
+                hands[0].first { it.suit == que[0] }
+            } else {
+                hands[0].firstOrNull { it.id == drawnId }
+            }
+            if (target != null) discardPlayerTile(target.id)
+        }
+        autoMoQieRunnable = r
+        handler.postDelayed(r, 320L)
+    }
+
+    private fun onAutoHuChanged() {
+        cancelAutoMoQie()
+        if (autoHu && phase == "player_discard" && turn == 0 && MjRules.canHu(hands[0], que[0], laiziCode)) {
+            declareHu(0, true)
+        }
+    }
+
+    private fun selectedCode(): String? = selectedId?.let { id -> hands[0].firstOrNull { it.id == id }?.code }
 
     private fun compactBtn(label: String, style: String, spSize: Float, onClick: () -> Unit): TextView =
         context.makeStyledButton(label, style, spSize, onClick).apply {
@@ -419,6 +500,44 @@ class MahjongTableView(
         innerContainer.addView(topRightBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
             rightMargin = context.dp(8); topMargin = context.dp(6)
         })
+
+        // 2b. 四枚紧凑快捷开关（右上悬浮竖列，不占牌河与手牌高度）
+        val quickToggleBar = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
+        fun addQuickToggle(key: String, label: String, onClick: () -> Unit) {
+            val tv = TextView(context).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                isSingleLine = true
+                setPadding(context.dp(5), context.dp(1), context.dp(5), context.dp(1))
+                setOnClickListener { onClick() }
+            }
+            quickToggleBar.addView(tv, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { if (toggleBtns.isNotEmpty()) topMargin = context.dp(2) })
+            toggleBtns[key] = tv
+        }
+        addQuickToggle("autoHu", "🏆自胡") {
+            autoHu = !autoHu; refreshToggleBars(); onAutoHuChanged()
+        }
+        addQuickToggle("autoMoQie", "🀄摸切") {
+            autoMoQie = !autoMoQie; refreshToggleBars(); scheduleAutoMoQieIfNeeded()
+        }
+        addQuickToggle("noClaim", "🚫免碰") {
+            noClaim = !noClaim; refreshToggleBars()
+        }
+        addQuickToggle("autoPass", "⏭自动过") {
+            autoPass = !autoPass; refreshToggleBars()
+        }
+        innerContainer.addView(quickToggleBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+            rightMargin = context.dp(8); topMargin = context.dp(30)
+        })
+        refreshToggleBars()
 
         // 3. Top Seat (North, seat 2): Green-backed tiles centered + Avatar card on right of tiles
         val topSeatRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -689,6 +808,7 @@ class MahjongTableView(
 
     fun stopTimers() {
         handler.removeCallbacksAndMessages(null)
+        cancelAutoMoQie()
         bubbleHideRunnable = null
         spotlightHideRunnable = null
         burstFx.clearAll()
@@ -713,7 +833,12 @@ class MahjongTableView(
             for (i in 0..3) { hands[i].clear(); melds[i].clear(); seatDiscards[i].clear(); que[i] = null }
             lastDiscardSeat = -1
             winners.clear(); selectedId = null; pendingTile = null; pendingSeat = -1
+            lastDrawnTileId = -1
             swapSelectedIds.clear(); pendingChiOptions = emptyList()
+            pendingHuSeats = emptyList(); pendingIsRobKong = false
+            pendingKongSeat = -1; pendingKongCode = null
+            pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
+            pendingChiOptions = emptyList()
             laiziCode = if (modeId == "mj-hongzhong") "zi_5" else null
             phase = "waiting_sync"
             turn = 0
@@ -732,6 +857,11 @@ class MahjongTableView(
         for (i in 0..3) { hands[i].clear(); melds[i].clear(); seatDiscards[i].clear(); que[i] = null }
         lastDiscardSeat = -1
         winners.clear(); selectedId = null; pendingTile = null
+        lastDrawnTileId = -1
+        pendingHuSeats = emptyList(); pendingIsRobKong = false
+        pendingKongSeat = -1; pendingKongCode = null
+        pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
+        pendingChiOptions = emptyList()
         laiziCode = if (modeId == "mj-hongzhong") "zi_5" else null
         pendingDealAnim = true
 
@@ -767,6 +897,9 @@ class MahjongTableView(
         if (isMultiplayer() && isHost()) broadcastDealSnapshot()
         SoundFx.tile()
         renderAll()
+        if (autoHu && phase == "player_discard" && MjRules.canHu(hands[0], que[0], laiziCode)) {
+            declareHu(0, true)
+        }
     }
 
     private fun confirmSwap3() {
@@ -824,6 +957,7 @@ class MahjongTableView(
     }
 
     private fun clickTile(tileId: Int) {
+        if (phase == "player_discard") cancelAutoMoQie()
         if (phase == "swap3") {
             val t = hands[0].find { it.id == tileId } ?: return
             if (tileId in swapSelectedIds) {
@@ -844,6 +978,7 @@ class MahjongTableView(
     }
 
     private fun discardPlayerTile(tileId: Int) {
+        cancelAutoMoQie()
         val idx = hands[0].indexOfFirst { it.id == tileId }
         if (idx < 0) return
         val t = hands[0][idx]
@@ -862,6 +997,24 @@ class MahjongTableView(
         onDiscard(0, t)
     }
 
+    /** 四家牌河、副露与手牌的可见张数统计，供 AI 计算有效进张与熟张。 */
+    private fun visibleCounts(): Map<String, Int> {
+        val vis = mutableMapOf<String, Int>()
+        for (s in 0..3) {
+            seatDiscards[s].forEach { vis[it.code] = (vis[it.code] ?: 0) + 1 }
+            melds[s].forEach { m -> m.tiles.forEach { vis[it.code] = (vis[it.code] ?: 0) + 1 } }
+            hands[s].forEach { vis[it.code] = (vis[it.code] ?: 0) + 1 }
+        }
+        return vis
+    }
+
+    private fun removeClaimedDiscard(fromSeat: Int, tile: MjTile) {
+        if (fromSeat in 0..3 && seatDiscards[fromSeat].isNotEmpty() &&
+            seatDiscards[fromSeat].last().code == tile.code) {
+            seatDiscards[fromSeat].removeAt(seatDiscards[fromSeat].lastIndex)
+        }
+    }
+
     private fun onDiscard(seat: Int, tile: MjTile) {
         seatDiscards[seat].add(tile)
         lastDiscardSeat = seat
@@ -870,37 +1023,145 @@ class MahjongTableView(
         val names = arrayOf(getNickname(), "南·明月", "北·墨竹", "西·清风")
         tvTurnStatus.text = "${names[seat]} 打出【${MjRules.tileLabel(tile)}】"
 
-        if (seat != 0 && 0 !in winners) {
-            val canHu = MjRules.canHu(hands[0] + tile, que[0], laiziCode)
+        pendingIsRobKong = false
+        pendingKongSeat = -1
+        pendingKongCode = null
+        val huSeats = MahjongAi.findMultiHuSeats(seat, tile, hands.toList(), winners, que.toList(), laiziCode)
+        pendingHuSeats = huSeats
+        if (huSeats.isNotEmpty()) {
+            // 一炮多响：玩家可胡时交由动作栏选择「胡 / 过」，玩家胡同步带出其余可胡 AI
+            if (0 in huSeats) {
+                if (autoHu) {
+                    settleHu(huSeats, selfDrawSeat = null, discarderSeat = seat, robKong = false, winningTile = tile)
+                    return
+                }
+                if (autoPass) {
+                    val aiHuSeats = huSeats.filter { it != 0 }
+                    if (aiHuSeats.isNotEmpty()) {
+                        settleHu(aiHuSeats, selfDrawSeat = null, discarderSeat = seat, robKong = false, winningTile = tile)
+                        return
+                    }
+                } else {
+                    val same = hands[0].count { it.code == tile.code }
+                    val canPong = same >= 2 && tile.suit != que[0] && tile.code != laiziCode
+                    val canKong = same >= 3 && tile.suit != que[0] && tile.code != laiziCode
+                    val chiOpts = if (mode == "mj-guangdong" && seat == 3) MjRules.findChiOptions(hands[0], tile) else emptyList()
+                    phase = "player_claim"; pendingTile = tile; pendingSeat = seat
+                    pendingCanHu = true; pendingCanPong = canPong; pendingCanKong = canKong
+                    pendingChiOptions = chiOpts
+                    renderAll(); return
+                }
+            } else {
+                settleHu(huSeats, selfDrawSeat = null, discarderSeat = seat, robKong = false, winningTile = tile)
+                return
+            }
+        }
+
+        // 无人胡牌：玩家可选择吃 / 碰 / 明杠；noClaim / autoPass 直接跳过拦截栏
+        if (seat != 0 && 0 !in winners && !noClaim && !autoPass) {
             val same = hands[0].count { it.code == tile.code }
-            val canPong = same >= 2 && tile.suit != que[0]
-            val canKong = same >= 3 && tile.suit != que[0]
+            val canPong = same >= 2 && tile.suit != que[0] && tile.code != laiziCode
+            val canKong = same >= 3 && tile.suit != que[0] && tile.code != laiziCode
             val chiOpts = if (mode == "mj-guangdong" && seat == 3) MjRules.findChiOptions(hands[0], tile) else emptyList()
-            if (canHu || canPong || canKong || chiOpts.isNotEmpty()) {
+            if (canPong || canKong || chiOpts.isNotEmpty()) {
                 phase = "player_claim"; pendingTile = tile; pendingSeat = seat
-                pendingCanHu = canHu; pendingCanPong = canPong; pendingCanKong = canKong
+                pendingHuSeats = emptyList()
+                pendingCanHu = false; pendingCanPong = canPong; pendingCanKong = canKong
                 pendingChiOptions = chiOpts
                 renderAll(); return
             }
         }
-        for (s in 1..3) {
-            if (s == seat || s in winners) continue
-            if (MjRules.canHu(hands[s] + tile, que[s], laiziCode)) { declareHu(s, false); return }
-        }
+        if (tryAiClaim(seat, tile)) return
         advanceTurn(seat)
+    }
+
+    /** 无人胡牌时，按顺时针顺序让 AI 依据牌效决策明杠 / 碰 / 吃。 */
+    private fun tryAiClaim(seat: Int, tile: MjTile): Boolean {
+        for (step in 1..3) {
+            val s = (seat + step) % 4
+            if (s == 0 || s in winners) continue
+            val que = que[s]
+            val notQue = (que == null || tile.suit != que) && tile.code != laiziCode
+            val same = hands[s].count { it.code == tile.code }
+            if (notQue && same >= 3 && MahjongAi.shouldKong(hands[s], melds[s].size, tile, que, laiziCode)) {
+                removeClaimedDiscard(seat, tile)
+                val grp = mutableListOf(tile); var rem = 0
+                val it = hands[s].iterator()
+                while (it.hasNext() && rem < 3) {
+                    val x = it.next()
+                    if (x.code == tile.code) { grp.add(x); it.remove(); rem++ }
+                }
+                melds[s].add(MjMeld("kong", grp))
+                MjRules.sortHand(hands[s], laiziCode, que)
+                SoundFx.tile(); VoiceEngine.speakTts("杠！", 0)
+                if (wall.isNotEmpty()) hands[s].add(wall.removeAt(wall.lastIndex))
+                turn = s; phase = "ai_turn"
+                renderAll(); handler.postDelayed({ aiTurn(s) }, 460)
+                return true
+            }
+            if (notQue && same >= 2 && MahjongAi.shouldPong(hands[s], melds[s].size, tile, que, laiziCode)) {
+                removeClaimedDiscard(seat, tile)
+                val grp = mutableListOf(tile); var rem = 0
+                val it = hands[s].iterator()
+                while (it.hasNext() && rem < 2) {
+                    val x = it.next()
+                    if (x.code == tile.code) { grp.add(x); it.remove(); rem++ }
+                }
+                melds[s].add(MjMeld("pong", grp))
+                MjRules.sortHand(hands[s], laiziCode, que)
+                SoundFx.tile(); VoiceEngine.playPong(s)
+                turn = s; phase = "ai_turn"
+                renderAll(); handler.postDelayed({ aiTurn(s) }, 460)
+                return true
+            }
+            if (mode == "mj-guangdong" && (s + 3) % 4 == seat && notQue) {
+                val opts = MjRules.findChiOptions(hands[s], tile)
+                if (opts.isNotEmpty()) {
+                    removeClaimedDiscard(seat, tile)
+                    val (a, b) = opts.first()
+                    hands[s].removeAll { it.id == a.id || it.id == b.id }
+                    melds[s].add(MjMeld("chi", listOf(a, b, tile).sortedBy { it.v }))
+                    MjRules.sortHand(hands[s], laiziCode, que)
+                    SoundFx.tile(); VoiceEngine.speakTts("吃！", 0)
+                    turn = s; phase = "ai_turn"
+                    renderAll(); handler.postDelayed({ aiTurn(s) }, 460)
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private fun handleClaim(act: String) {
         val t = pendingTile ?: return
         val fromSeat = pendingSeat
+        val isRob = pendingIsRobKong
+        val huSeats = pendingHuSeats
         pendingTile = null
-        if (act == "pass") { advanceTurn(fromSeat); return }
-        if (act == "hu") {
-            if (fromSeat in 0..3 && seatDiscards[fromSeat].isNotEmpty()) seatDiscards[fromSeat].removeAt(seatDiscards[fromSeat].lastIndex)
-            declareHu(0, false); return
+        pendingIsRobKong = false
+        pendingHuSeats = emptyList()
+        if (act == "pass") {
+            pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
+            pendingChiOptions = emptyList()
+            val aiHuSeats = huSeats.filter { it != 0 }
+            if (isRob) {
+                if (aiHuSeats.isNotEmpty()) settleHu(aiHuSeats, null, fromSeat, robKong = true, winningTile = t)
+                else finishPendingBuKong()
+            } else if (aiHuSeats.isNotEmpty()) {
+                // 玩家放过点炮牌，其余可胡 AI 依然按一炮多响结算
+                settleHu(aiHuSeats, null, fromSeat, robKong = false, winningTile = t)
+            } else {
+                advanceTurn(fromSeat)
+            }
+            return
         }
+        if (act == "hu") {
+            settleHu(huSeats, selfDrawSeat = null, discarderSeat = fromSeat, robKong = isRob, winningTile = t)
+            return
+        }
+        if (isRob) return
         if (act == "pong" || act == "kong") {
-            if (fromSeat in 0..3 && seatDiscards[fromSeat].isNotEmpty()) seatDiscards[fromSeat].removeAt(seatDiscards[fromSeat].lastIndex)
+            removeClaimedDiscard(fromSeat, t)
             val need = if (act == "kong") 3 else 2
             val grp = mutableListOf(t); var rem = 0
             val it = hands[0].iterator()
@@ -911,16 +1172,20 @@ class MahjongTableView(
             melds[0].add(MjMeld(act, grp))
             MjRules.sortHand(hands[0], laiziCode, que[0])
             SoundFx.tile()
+            pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
+            pendingChiOptions = emptyList()
             if (act == "kong") VoiceEngine.speakTts("杠！", 0) else VoiceEngine.playPong(0)
             onToast(if (act == "kong") "明杠！补摸一张" else "碰！请出牌")
             turn = 0
             if (act == "kong" && wall.isNotEmpty()) hands[0].add(wall.removeAt(wall.lastIndex))
+            lastDrawnTileId = -1
             phase = "player_discard"
             renderAll()
         } else if (act == "chi" && pendingChiOptions.isNotEmpty()) {
-            if (fromSeat in 0..3 && seatDiscards[fromSeat].isNotEmpty()) seatDiscards[fromSeat].removeAt(seatDiscards[fromSeat].lastIndex)
+            removeClaimedDiscard(fromSeat, t)
             val (a, b) = pendingChiOptions.first()
             pendingChiOptions = emptyList()
+            pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
             hands[0].removeAll { it.id == a.id || it.id == b.id }
             val grp = listOf(a, b, t).sortedBy { it.v }
             melds[0].add(MjMeld("chi", grp))
@@ -958,13 +1223,100 @@ class MahjongTableView(
         hands[0].remove(tile)
         val old = melds[0][mIdx]
         melds[0][mIdx] = MjMeld("kong", old.tiles + tile)
+        performAfterBuKong(0, tile, code)
+    }
+
+    private fun aiAnKong(seat: Int, code: String) {
+        val grp = hands[seat].filter { it.code == code }.take(4)
+        if (grp.size < 4) return
+        val ids = grp.map { it.id }.toSet()
+        hands[seat].removeAll { it.id in ids }
+        melds[seat].add(MjMeld("ankong", grp))
+        SoundFx.tile(); TableFx.vibrate(context, false)
+        VoiceEngine.speakTts("暗杠！", 0)
+        if (wall.isNotEmpty()) hands[seat].add(wall.removeAt(wall.lastIndex))
+        MjRules.sortHand(hands[seat], laiziCode, que[seat])
+        turn = seat; phase = "ai_turn"
+        renderAll(); handler.postDelayed({ aiTurn(seat) }, 420)
+    }
+
+    private fun aiBuKong(seat: Int, tile: MjTile, code: String) {
+        val mIdx = melds[seat].indexOfFirst { it.type == "pong" && it.tiles.firstOrNull()?.code == code }
+        if (mIdx < 0) return
+        hands[seat].removeAll { it.id == tile.id }
+        val old = melds[seat][mIdx]
+        melds[seat][mIdx] = MjMeld("kong", old.tiles + tile)
+        performAfterBuKong(seat, tile, code)
+    }
+
+    /** 补杠(巴杠)落牌后先检查抢杠胡；无人抢杠或玩家过后再补摸。 */
+    private fun performAfterBuKong(seat: Int, tile: MjTile, code: String) {
         SoundFx.tile(); TableFx.vibrate(context, false)
         VoiceEngine.speakTts("补杠！", 0)
+        pendingKongSeat = seat
+        pendingKongCode = code
+        val huSeats = MahjongAi.findMultiHuSeats(seat, tile, hands.toList(), winners, que.toList(), laiziCode)
+        if (huSeats.isNotEmpty()) {
+            pendingIsRobKong = true
+            pendingHuSeats = huSeats
+            pendingTile = tile
+            pendingSeat = seat
+            pendingCanHu = 0 in huSeats
+            pendingCanPong = false; pendingCanKong = false; pendingChiOptions = emptyList()
+            val names = arrayOf(getNickname(), "南·明月", "北·墨竹", "西·清风")
+            if (0 in huSeats) {
+                if (autoHu) {
+                    settleHu(huSeats, null, seat, robKong = true, winningTile = tile)
+                    return
+                }
+                if (autoPass) {
+                    val aiHuSeats = huSeats.filter { it != 0 }
+                    if (aiHuSeats.isNotEmpty()) settleHu(aiHuSeats, null, seat, robKong = true, winningTile = tile)
+                    else finishPendingBuKong()
+                    return
+                }
+                phase = "player_claim"
+                onToast("⚡ ${names[seat]} 补杠，可抢杠胡！")
+                tvTurnStatus.text = "⚡ 抢杠胡机会 · 请选择 抢杠胡 / 过"
+                renderAll()
+            } else {
+                onToast("⚡ ${names[seat]} 补杠被抢杠胡！")
+                settleHu(huSeats, null, seat, robKong = true, winningTile = tile)
+            }
+            return
+        }
+        finishPendingBuKong()
+    }
+
+    private fun finishPendingBuKong() {
+        val seat = pendingKongSeat
+        pendingKongSeat = -1
+        pendingKongCode = null
+        pendingIsRobKong = false
+        pendingHuSeats = emptyList()
+        pendingTile = null
+        pendingSeat = -1
+        if (seat < 0) return
         onToast("巴杠成功！补摸一张")
-        if (wall.isNotEmpty()) hands[0].add(wall.removeAt(wall.lastIndex))
-        MjRules.sortHand(hands[0], laiziCode, que[0])
+        if (wall.isNotEmpty()) hands[seat].add(wall.removeAt(wall.lastIndex))
+        MjRules.sortHand(hands[seat], laiziCode, que[seat])
         selectedId = null
-        renderAll()
+        turn = seat
+        if (seat == 0) {
+            if (autoHu && MjRules.canHu(hands[0], que[0], laiziCode)) {
+                declareHu(0, true)
+                return
+            }
+            lastDrawnTileId = hands[0].lastOrNull()?.id ?: -1
+            phase = "player_discard"
+            tvTurnStatus.text = "巴杠补摸完成 · 轮到你出牌"
+            renderAll()
+            scheduleAutoMoQieIfNeeded()
+        } else {
+            phase = "ai_turn"
+            renderAll()
+            handler.postDelayed({ aiTurn(seat) }, 420)
+        }
     }
 
     private fun advanceTurn(prevSeat: Int) {
@@ -994,59 +1346,130 @@ class MahjongTableView(
         turn = next
         hands[next].add(wall.removeAt(wall.lastIndex))
         if (next == 0) {
+            if (autoHu && MjRules.canHu(hands[0], que[0], laiziCode)) {
+                declareHu(0, true)
+                return
+            }
+            lastDrawnTileId = hands[0].last().id
             phase = "player_discard"; SoundFx.tile()
             tvTurnStatus.text = "轮到你出牌"
             renderAll()
+            scheduleAutoMoQieIfNeeded()
         } else {
             phase = "ai_turn"; renderAll(); handler.postDelayed({ aiTurn(next) }, 560)
         }
     }
 
     private fun aiTurn(seat: Int) {
-        if (phase != "ai_turn" || turn != seat) return
+        if (phase != "ai_turn" || turn != seat || seat == 0) return
         if (MjRules.canHu(hands[seat], que[seat], laiziCode)) { declareHu(seat, true); return }
-        var pickIdx = hands[seat].indexOfFirst { que[seat] != null && it.suit == que[seat] }
-        if (pickIdx < 0) pickIdx = hands[seat].indexOfLast { it.code != laiziCode }.let { if (it < 0) 0 else it }
-        val tile = hands[seat].removeAt(pickIdx)
-        MjRules.sortHand(hands[seat], laiziCode, que[seat])
+        val q = que[seat]
+        val meldCount = melds[seat].size
+        if (wall.isNotEmpty()) {
+            // 合理暗杠：不破坏已听状态或能降低/保持向听数
+            val anKongCode = hands[seat].firstOrNull { t ->
+                t.code != laiziCode && (q == null || t.suit != q) &&
+                    hands[seat].count { it.code == t.code } >= 4 &&
+                    MahjongAi.shouldKong(hands[seat], meldCount, t, q, laiziCode)
+            }?.code
+            if (anKongCode != null) { aiAnKong(seat, anKongCode); return }
+            // 补杠：补摸前由 performAfterBuKong 检测抢杠胡
+            val buKong = melds[seat].firstOrNull { it.type == "pong" }?.tiles?.firstOrNull()?.code
+                ?.let { code -> hands[seat].firstOrNull { it.code == code } }
+                ?.takeIf { MahjongAi.shouldKong(hands[seat], meldCount, it, q, laiziCode, isBuKong = true) }
+            if (buKong != null) { aiBuKong(seat, buKong, buKong.code); return }
+        }
+        val seen = visibleCounts()
+        val river = seatDiscards.filterIndexed { s, _ -> s != seat }.flatten()
+        val tile = MahjongAi.chooseDiscard(hands[seat], meldCount, q, laiziCode, seen, river)
+        val idx = hands[seat].indexOfFirst { it.id == tile.id }
+        if (idx >= 0) hands[seat].removeAt(idx)
+        MjRules.sortHand(hands[seat], laiziCode, q)
         onDiscard(seat, tile)
     }
 
     private fun declareHu(seat: Int, selfDraw: Boolean) {
+        settleHu(listOf(seat), if (selfDraw) seat else null, -1, robKong = false)
+    }
+
+    /** 统一结算自摸 / 点炮 / 一炮多响 / 抢杠胡（含玩家与多家 AI 同步胡牌）。 */
+    private fun settleHu(
+        winSeats: List<Int>,
+        selfDrawSeat: Int?,
+        discarderSeat: Int,
+        robKong: Boolean,
+        winningTile: MjTile? = null
+    ) {
+        if (winSeats.isEmpty()) return
         val names = arrayOf(getNickname(), "南·明月", "北·墨竹", "西·清风")
+        val selfDraw = selfDrawSeat != null
         SoundFx.win()
-        VoiceEngine.playHu(seat)
+        winSeats.forEach { VoiceEngine.playHu(it) }
         burstFx.playHuFireworks()
         TableFx.vibrate(context, true)
-        val (fanName, fanVal) = MjRules.evaluateFan(hands[seat], melds[seat], laiziCode)
-        var extra = "（$fanName ${fanVal}番）"
-        var mult = (if (selfDraw) 2 else 1) * fanVal
-        if (mode == "mj-guangdong") {
-            val take = minOf(4, wall.size); var hits = 0
-            repeat(take) { if (wall.removeAt(wall.lastIndex).v in listOf(1, 5, 9)) hits++ }
-            mult += hits; extra = "（$fanName · 广东买马中 ${hits} 匹，×${mult}倍）"
+        if (!robKong && winningTile != null && discarderSeat in 0..3) {
+            removeClaimedDiscard(discarderSeat, winningTile)
         }
-        if (seat == 0 && isMultiplayer()) {
-            onSendGameAction(JSONObject().apply { put("action", "mj_hu"); put("selfDraw", selfDraw) })
+        pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
+        pendingChiOptions = emptyList(); pendingHuSeats = emptyList()
+        pendingIsRobKong = false; pendingTile = null; pendingSeat = -1
+        pendingKongSeat = -1; pendingKongCode = null
+
+        // 广东买马只摸一次，供本轮全部胡家共用
+        val maHits = if (mode == "mj-guangdong") {
+            val take = minOf(4, wall.size); var h = 0
+            repeat(take) { if (wall.removeAt(wall.lastIndex).v in listOf(1, 5, 9)) h++ }
+            h
+        } else 0
+
+        var playerMult = 1
+        val details = mutableListOf<String>()
+        for (s in winSeats) {
+            if (winningTile != null && !selfDraw && hands[s].size % 3 == 1 &&
+                hands[s].none { it.id == winningTile.id }) {
+                hands[s].add(winningTile)
+            }
+            val (fanName, fanVal) = MjRules.evaluateFan(hands[s], melds[s], laiziCode)
+            var mult = (if (selfDraw) 2 else 1) * fanVal
+            var extra = "（$fanName ${fanVal}番）"
+            if (robKong) {
+                mult = mult * 2 + 2
+                extra = "（⚡ 抢杠胡 · $fanName +2番 · ×${mult}倍）"
+            }
+            if (mode == "mj-guangdong") {
+                mult += maHits
+                extra = "（${if (robKong) "⚡ 抢杠胡 · " else ""}$fanName · 广东买马中 ${maHits} 匹，×${mult}倍）"
+            }
+            if (s == 0) {
+                playerMult = mult
+                if (isMultiplayer()) {
+                    onSendGameAction(JSONObject().apply { put("action", "mj_hu"); put("selfDraw", selfDraw) })
+                }
+            }
+            val actName = if (selfDraw) "自摸" else if (robKong) "⚡ 抢杠胡" else "点炮"
+            details.add("${names[s]} ${actName}胡牌！$extra")
         }
+        val summary = details.joinToString("；")
         if (mode == "mj-sichuan") {
-            winners.add(seat)
-            onToast("${names[seat]} ${if (selfDraw) "自摸" else "点炮"}胡牌！$extra")
-            if (seat == 0 || winners.size >= 3) {
+            winSeats.forEach { winners.add(it) }
+            onToast("$summary${if (winSeats.size > 1) "（一炮多响）" else ""}")
+            if (0 in winSeats || winners.size >= 3) {
                 phase = "over"; renderAll()
-                val won = seat == 0
-                val delta = if (won) 400 * mult else -280
-                StatsStore.recordGame(context, mode, won, mult, false, won, 0)
+                val won = 0 in winSeats
+                val delta = if (won) 400 * playerMult else -280 * winSeats.size
+                StatsStore.recordGame(context, mode, won, playerMult, false, won, 0)
                 if (!won) SoundFx.lose()
-                onGameOver(won, "${names[seat]} ${if (selfDraw) "自摸" else "荣胡"}$extra，血战收官！", delta)
-            } else advanceTurn(seat)
+                onGameOver(won, "$summary，血战收官！", delta)
+            } else {
+                advanceTurn(winSeats.last())
+            }
         } else {
             phase = "over"; renderAll()
-            val won = seat == 0
-            val delta = (if (won) 350 else -240) * mult
-            StatsStore.recordGame(context, mode, won, mult, false, won, 0)
+            val won = 0 in winSeats
+            val delta = (if (won) 350 * playerMult else -240 * winSeats.size)
+            StatsStore.recordGame(context, mode, won, playerMult, false, won, 0)
             if (!won) SoundFx.lose()
-            onGameOver(won, "${names[seat]} ${if (selfDraw) "自摸胡牌" else "点炮胡牌"}！$extra", delta)
+            onGameOver(won, summary, delta)
         }
     }
 
@@ -1083,6 +1506,7 @@ class MahjongTableView(
                     return out
                 }
                 stopTimers()
+                lastDrawnTileId = -1
                 mode = obj.optString("mode", mode)
                 phase = obj.optString("phase", "player_discard")
                 turn = obj.optInt("turn", 0)
@@ -1099,6 +1523,10 @@ class MahjongTableView(
                 pendingCanPong = false
                 pendingCanKong = false
                 pendingChiOptions = emptyList()
+                pendingHuSeats = emptyList()
+                pendingIsRobKong = false
+                pendingKongSeat = -1
+                pendingKongCode = null
                 swapBar.visibility = if (phase == "swap3") View.VISIBLE else View.GONE
                 dingqueBar.visibility = if (phase == "dingque") View.VISIBLE else View.GONE
                 tvTurnStatus.text = when (phase) {
@@ -1127,12 +1555,25 @@ class MahjongTableView(
         }
     }
 
-    private fun buildTileView(t: MjTile, w: Int, h: Int, interactive: Boolean, lastHighlight: Boolean = false): View {
+    private fun buildTileView(
+        t: MjTile,
+        w: Int,
+        h: Int,
+        interactive: Boolean,
+        lastHighlight: Boolean = false,
+        sameHighlight: Boolean = false
+    ): View {
         val isLaizi = laiziCode != null && t.code == laiziCode
         val isSel = interactive && (selectedId == t.id || (phase == "swap3" && t.id in swapSelectedIds))
-        return MahjongTileView(context, t, isLaizi = isLaizi, isSelected = isSel, isHighlighted = lastHighlight).apply {
-            translationY = if (isSel) -context.dp(11).toFloat() else 0f
-            elevation = context.dp(if (isSel) 5 else 2).toFloat()
+        val sameCodeGlow = !interactive && selectedCode() != null && t.code == selectedCode()
+        return MahjongTileView(context, t, isLaizi = isLaizi, isSelected = isSel,
+            isHighlighted = lastHighlight || sameHighlight || sameCodeGlow).apply {
+            translationY = when {
+                isSel -> -context.dp(11).toFloat()
+                sameHighlight || sameCodeGlow -> -context.dp(2).toFloat()
+                else -> 0f
+            }
+            elevation = context.dp(if (isSel) 5 else if (sameHighlight || sameCodeGlow) 4 else 2).toFloat()
             layoutParams = LinearLayout.LayoutParams(w, h)
             if (interactive) {
                 var downY = 0f
@@ -1171,11 +1612,12 @@ class MahjongTableView(
         box.removeAllViews()
         val list = seatDiscards[seat].takeLast(perRow * 2)
         val rw = context.dp(20); val rh = context.dp(27)
+        val selCode = selectedCode()
         list.chunked(perRow).forEachIndexed { rIdx, chunk ->
             val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
             chunk.forEachIndexed { cIdx, t ->
                 val isLast = seat == lastDiscardSeat && (rIdx * perRow + cIdx) == list.lastIndex
-                val v = buildTileView(t, rw, rh, false, isLast)
+                val v = buildTileView(t, rw, rh, false, isLast, selCode != null && t.code == selCode)
                 val lp = v.layoutParams as LinearLayout.LayoutParams
                 if (cIdx > 0) lp.leftMargin = context.dp(1)
                 row.addView(v, lp)
@@ -1236,13 +1678,14 @@ class MahjongTableView(
 
         meldBox.removeAllViews()
         meldBox.visibility = if (melds[0].isEmpty()) View.GONE else View.VISIBLE
+        val selCode = selectedCode()
         melds[0].forEach { m ->
             val grp = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL; setPadding(context.dp(2), context.dp(2), context.dp(2), context.dp(2))
                 background = context.roundBg(0x55000000, 5, 0x44D4AF37, 1)
             }
             m.tiles.forEachIndexed { i, t ->
-                val v = buildTileView(t, meldW, meldH, false)
+                val v = buildTileView(t, meldW, meldH, false, sameHighlight = selCode != null && t.code == selCode)
                 val lp = v.layoutParams as LinearLayout.LayoutParams
                 if (i > 0) lp.leftMargin = context.dp(1)
                 grp.addView(v, lp)
@@ -1300,11 +1743,16 @@ class MahjongTableView(
         actionBar.removeAllViews()
         val gap = context.dp(8)
         if (phase == "player_claim" && pendingTile != null) {
+            if (pendingIsRobKong) {
+                if (pendingCanHu) actionBar.addView(compactBtn("⚡ 抢杠胡！", "gold", 12.5f) { handleClaim("hu") }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = gap })
+                actionBar.addView(compactBtn("过", "dark", 12f) { handleClaim("pass") })
+            } else {
             if (pendingCanHu) actionBar.addView(compactBtn("🏆 胡！", "gold", 12.5f) { handleClaim("hu") }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = gap })
             if (pendingCanKong) actionBar.addView(compactBtn("杠", "jade", 12f) { handleClaim("kong") }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = gap })
             if (pendingCanPong) actionBar.addView(compactBtn("碰", "jade", 12f) { handleClaim("pong") }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = gap })
             if (pendingChiOptions.isNotEmpty()) actionBar.addView(compactBtn("吃", "jade", 12f) { handleClaim("chi") }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = gap })
             actionBar.addView(compactBtn("过", "dark", 12f) { handleClaim("pass") })
+            }
         } else if (phase == "player_discard" && turn == 0) {
             if (MjRules.canHu(hands[0], que[0], laiziCode)) {
                 actionBar.addView(compactBtn("🏆 自摸胡！", "gold", 12.5f) { declareHu(0, true) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = gap })
@@ -1330,7 +1778,7 @@ class MahjongTableView(
 
     /** 仅导出单机、未结束的麻将快照；联机局或已结束局返回 null。 */
     fun exportCheckpoint(): MahjongCheckpoint? {
-        if (isMultiplayer() || phase == "idle" || phase == "over") return null
+        if (isMultiplayer() || phase == "idle" || phase == "over" || pendingIsRobKong) return null
         return MahjongCheckpoint(
             schemaVersion = CURRENT_SCHEMA_VERSION,
             mode = mode,
@@ -1382,7 +1830,16 @@ class MahjongTableView(
         pendingCanPong = cp.pendingCanPong
         pendingCanKong = cp.pendingCanKong
         pendingChiOptions = cp.pendingChiOptions.map { it.first to it.second }
+        pendingIsRobKong = false
+        pendingKongSeat = -1
+        pendingKongCode = null
+        val restoredPending = pendingTile
+        pendingHuSeats = if (restoredPending != null && pendingSeat in 0..3)
+            MahjongAi.findMultiHuSeats(pendingSeat, restoredPending, hands.toList(), winners, que.toList(), laiziCode)
+        else emptyList()
+        pendingCanHu = 0 in pendingHuSeats
         selectedId = null
+        lastDrawnTileId = -1
         pendingDealAnim = false
         btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
         tvMode.text = GAME_CATALOG.find { it.id == mode }?.title ?: "麻将"
@@ -1393,7 +1850,7 @@ class MahjongTableView(
         tvTurnStatus.text = when (phase) {
             "swap3" -> "四川血战 · 换三张（可点手牌调整3张同花色）"
             "dingque" -> "换三张完成 · 请选择本局定缺花色"
-            "player_claim" -> "对手打出牌 · 请选择吃 / 碰 / 杠 / 胡或过"
+            "player_claim" -> if (pendingIsRobKong) "⚡ 对手补杠 · 请选择抢杠胡 / 过" else "对手打出牌 · 请选择吃 / 碰 / 杠 / 胡或过"
             "ai_turn" -> "等待对手出牌..."
             else -> "轮到你出牌"
         }

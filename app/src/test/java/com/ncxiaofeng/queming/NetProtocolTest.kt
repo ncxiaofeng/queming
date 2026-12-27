@@ -97,6 +97,57 @@ class NetProtocolTest {
         }
     }
 
+    @Test
+    fun formatUdpBeaconWithModeTitleAppendsFifthSegment() {
+        val frame = NetProtocol.formatUdpBeacon("小雀", "1HGE135", "192.168.1.1", "经典三人斗地主")
+        assertEquals("QUEMING|小雀|1HGE135|192.168.1.1|经典三人斗地主", frame)
+        // 3 参旧调用仍生成 4 段格式
+        assertEquals("QUEMING|小雀|1HGE135|192.168.1.1", NetProtocol.formatUdpBeacon("小雀", "1HGE135", "192.168.1.1"))
+        assertEquals("QUEMING|小雀|1HGE135|192.168.1.1", NetProtocol.formatUdpBeacon("小雀", "1HGE135", "192.168.1.1", ""))
+    }
+
+    @Test
+    fun parseUdpBeaconWithModeTitleRoundTrip() {
+        val frame = NetProtocol.formatUdpBeacon("阿雀", "ABCD12", "10.0.0.8", "四川血战到底")
+        assertEquals(frame, "QUEMING|阿雀|ABCD12|10.0.0.8|四川血战到底")
+        assertEquals(LanRoomInfo("阿雀", "ABCD12", "10.0.0.8", "四川血战到底"), NetProtocol.parseUdpBeacon(frame))
+        // 3 参构造保持 modeTitle = "" 的向后兼容
+        assertEquals(LanRoomInfo("阿雀", "ABCD12", "10.0.0.8"), NetProtocol.parseUdpBeacon("QUEMING|阿雀|ABCD12|10.0.0.8"))
+    }
+
+    @Test
+    fun formatUdpBeaconStripsPipeFromModeTitle() {
+        val frame = NetProtocol.formatUdpBeacon("阿|雀", "ABC123", "10.0.0.8", "斗地主|不洗牌")
+        assertEquals("QUEMING|阿雀|ABC123|10.0.0.8|斗地主不洗牌", frame)
+        val room = NetProtocol.parseUdpBeacon(frame)
+        assertEquals("阿雀", room?.hostName)
+        assertEquals("斗地主不洗牌", room?.modeTitle)
+    }
+
+    @Test
+    fun parseUdpBeaconSupportsLegacyFourSegmentAndBlankModeTitle() {
+        val legacy = NetProtocol.parseUdpBeacon("QUEMING|老K|1HGE135|192.168.1.1")
+        assertEquals(LanRoomInfo("老K", "1HGE135", "192.168.1.1", ""), legacy)
+        assertEquals("", legacy?.modeTitle)
+        val blankTitle = NetProtocol.parseUdpBeacon("QUEMING|老K|1HGE135|192.168.1.1|  ")
+        assertEquals(LanRoomInfo("老K", "1HGE135", "192.168.1.1", ""), blankTitle)
+        val withTitle = NetProtocol.parseUdpBeacon("QUEMING|老K|1HGE135|192.168.1.1|  经典跑得快  ")
+        assertEquals("经典跑得快", withTitle?.modeTitle)
+    }
+
+    @Test
+    fun parseUdpBeaconWithModeTitleRejectsInvalidBaseFields() {
+        val invalid = listOf(
+            "QUEMING||ABC123|192.168.1.1|经典三人斗地主",
+            "QUEMING|小雀||192.168.1.1|经典三人斗地主",
+            "QUEMING|小雀|ABC123|999.168.1.1|经典三人斗地主",
+            "HELLO|小雀|ABC123|192.168.1.1|经典三人斗地主"
+        )
+        for (frame in invalid) {
+            assertNull("非法带玩法名广播帧应返回 null: '$frame'", NetProtocol.parseUdpBeacon(frame))
+        }
+    }
+
     // ==================== PeerRegistry 连接状态机 ====================
 
     @Test

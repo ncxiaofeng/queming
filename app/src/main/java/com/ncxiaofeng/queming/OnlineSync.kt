@@ -69,4 +69,15 @@ object OnlineSeatMapper {
             else -> peers.getOrNull(1) ?: defaultSeat2
         }
     }
+
+    /**
+     * 炸金花 1v1 比牌目标席位映射：客户端本地目标 -> 房主绝对席位。
+     * 客户端本地左座 2（房主真人）映射为房主席位 0；本地右座 1（房主侧补位 AI）映射为房主席位 2。
+     */
+    fun zjhCompareTargetToHost(localTarget: Int, isHost: Boolean = false, seatCount: Int = 3): Int =
+        localToHost(localTarget, isHost, seatCount)
+
+    /** 炸金花 1v1 比牌目标席位映射：房主绝对席位 -> 客户端本地目标。 */
+    fun zjhCompareTargetToLocal(hostTarget: Int, isHost: Boolean = false, seatCount: Int = 3): Int =
+        hostToLocal(hostTarget, isHost, seatCount)
 }

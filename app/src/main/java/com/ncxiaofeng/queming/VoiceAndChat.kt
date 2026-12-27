@@ -1,6 +1,6 @@
 package com.ncxiaofeng.queming
 
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -36,6 +36,8 @@ object QuickChatCatalog {
  * - Automatic Android TextToSpeech fallback for specific card ranks & custom chat
  */
 object VoiceEngine {
+    /** 设置中心「语音播报」开关，关闭后跳过 OGG 播报与 TTS 兜底。 */
+    @Volatile var enabled: Boolean = true
     private var soundPool: SoundPool? = null
     private val clipIds = HashMap<String, Int>()
     private var tts: TextToSpeech? = null
@@ -88,14 +90,14 @@ object VoiceEngine {
     }
 
     fun playClip(key: String, rate: Float = 1.0f): Boolean {
-        if (SoundFx.muted) return true
+        if (!enabled || SoundFx.muted) return true
         val id = clipIds[key] ?: return false
         val sp = soundPool ?: return false
         return sp.play(id, 1f, 1f, 1, 0, rate.coerceIn(0.88f, 1.12f)) != 0
     }
 
     fun speakTts(text: String, seat: Int = 0) {
-        if (SoundFx.muted || !ttsReady) return
+        if (!enabled || SoundFx.muted || !ttsReady) return
         try {
             val pitch = when (seat) {
                 1 -> 1.12f
@@ -144,7 +146,7 @@ object VoiceEngine {
     }
 
     fun speakCombo(combo: CardCombo, cards: List<PlayingCard>, seat: Int = 0) {
-        if (SoundFx.muted) return
+        if (!enabled || SoundFx.muted) return
         val r = seatRate(seat)
         when (combo.type) {
             "rocket" -> if (!playClip("v_rocket", r)) speakTts("王炸！", seat)
@@ -192,15 +194,7 @@ fun Context.showQuickChatDialog(
         setBackgroundColor(0xFF0A221A.toInt())
     }
 
-    root.addView(TextView(this).apply {
-        text = "💬 局内快捷语音 & 聊天"
-        setTextColor(Palette.GOLD_LIGHT)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        setTypeface(null, Typeface.BOLD)
-        setPadding(0, 0, 0, dp(8))
-    })
-
-    lateinit var dlg: AlertDialog
+    lateinit var dlg: Dialog
 
     val scroll = ScrollView(this)
     val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -250,9 +244,9 @@ fun Context.showQuickChatDialog(
     inputRow.addView(btnSend)
     root.addView(inputRow)
 
-    dlg = AlertDialog.Builder(this)
-        .setView(root)
-        .setNegativeButton("关闭", null)
-        .create()
-    dlg.show()
+    dlg = createQuemingDialog(
+        title = "💬 局内快捷语音 & 聊天",
+        contentView = root,
+        negativeText = "关闭"
+    )
 }

@@ -1,18 +1,19 @@
 package com.ncxiaofeng.queming
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.widget.FrameLayout
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -57,7 +58,6 @@ class MainActivity : Activity() {
     private lateinit var gameHost: FrameLayout
     private lateinit var tvNetStatus: TextView
     private lateinit var tvCoins: TextView
-    private lateinit var btnSound: TextView
     private lateinit var btnBackLobby: TextView
     private lateinit var headerAvatar: AvatarView
     private lateinit var lobbyAvatar: AvatarView
@@ -75,7 +75,7 @@ class MainActivity : Activity() {
 
     // Active Net dialog live refresh callback
     private var netDialogRefresh: (() -> Unit)? = null
-    private var gameOverDialog: AlertDialog? = null
+    private var gameOverOverlay: View? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,6 +83,8 @@ class MainActivity : Activity() {
         configureEdgeToEdgeWindow()
 
         VoiceEngine.init(this)
+        SoundFx.init(this)
+        SettingsStore.applyAll(this)
         coins = prefs.getInt("coins", 10000)
         nickname = prefs.getString("nickname", "雅客") ?: "雅客"
 
@@ -107,13 +109,16 @@ class MainActivity : Activity() {
                 val act = obj.optString("action")
                 if (act.startsWith("card_")) cardTable.onRemoteGameAction(obj)
                 else if (act.startsWith("mj_")) mjTable.onRemoteGameAction(obj)
+                else if (act.startsWith("zjh_")) zjhTable.onRemoteGameAction(obj)
             }
             onPeerJoined = {
                 if (netManager.isHost) {
                     if (currentMode?.startsWith("ddz-") == true || currentMode == "pdk-classic") cardTable.broadcastDealSnapshot()
                     else if (currentMode?.startsWith("mj-") == true) mjTable.broadcastDealSnapshot()
+                    else if (currentMode == "zjh-classic") zjhTable.broadcastDealSnapshot()
                 }
             }
+            onDisconnectedFallback = { showMsg(it) }
         }
 
         rootLayout = LinearLayout(this).apply {
@@ -177,6 +182,11 @@ class MainActivity : Activity() {
             getNickname = { nickname },
             getCoins = { coins },
             onBackLobby = { showLobby() },
+            getPeerNames = { netManager.peers.toList() },
+            isOnline = { netManager.isOnline },
+            isHost = { netManager.isHost },
+            onSendGameAction = { obj -> netManager.sendGameAction(obj) },
+            onToast = { showMsg(it) },
             onGameOver = { won, desc, delta -> handleGameOver(won, desc, delta) }
         )
 
@@ -289,7 +299,7 @@ class MainActivity : Activity() {
         return LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(5), dp(8), dp(5))
             setBackgroundColor(0xFF0A231B.toInt())
 
             // Brand Logo + Title
@@ -306,7 +316,7 @@ class MainActivity : Activity() {
             tvNetStatus = TextView(this@MainActivity).apply {
                 text = "● 单机"
                 setTextColor(0xFF6EE7B7.toInt()); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); isSingleLine = true
-                setPadding(dp(8), dp(5), dp(8), dp(5))
+                setPadding(dp(7), dp(5), dp(7), dp(5))
                 background = roundBg(0x66062B20, 99, 0x66D4AF37, 1)
                 setOnClickListener { openNetDialog() }
             }
@@ -315,26 +325,8 @@ class MainActivity : Activity() {
                 text = "🪙 %,d".format(coins)
                 setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTypeface(null, Typeface.BOLD)
                 isSingleLine = true
-                setPadding(dp(8), dp(5), dp(8), dp(5))
+                setPadding(dp(7), dp(5), dp(7), dp(5))
                 background = roundBg(0x66000000, 99, 0x55D4AF37, 1)
-            }
-
-            btnSound = TextView(this@MainActivity).apply {
-                text = "🔊"; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(dp(7), dp(5), dp(7), dp(5))
-                background = roundBg(0x66062B20, 8, 0x44D4AF37, 1)
-                setOnClickListener {
-                    SoundFx.muted = !SoundFx.muted
-                    text = if (SoundFx.muted) "🔇" else "🔊"
-                    showMsg(if (SoundFx.muted) "音效已静音" else "音效已开启")
-                }
-            }
-
-            val btnStats = TextView(this@MainActivity).apply {
-                text = "🏆"; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(dp(7), dp(5), dp(7), dp(5))
-                background = roundBg(0x66062B20, 8, 0x44D4AF37, 1)
-                setOnClickListener { StatsStore.showStatsDialog(this@MainActivity, nickname, coins) }
             }
 
             val btnRules = TextView(this@MainActivity).apply {
@@ -342,6 +334,13 @@ class MainActivity : Activity() {
                 setPadding(dp(7), dp(5), dp(7), dp(5))
                 background = roundBg(0x66062B20, 8, 0x44D4AF37, 1)
                 setOnClickListener { openRulesDialog() }
+            }
+
+            val btnSettings = TextView(this@MainActivity).apply {
+                text = "⚙️"; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setPadding(dp(7), dp(5), dp(7), dp(5))
+                background = roundBg(0x66062B20, 8, 0x44D4AF37, 1)
+                setOnClickListener { openSettingsDialog() }
             }
 
             btnBackLobby = TextView(this@MainActivity).apply {
@@ -358,12 +357,11 @@ class MainActivity : Activity() {
             addView(seal, LinearLayout.LayoutParams(dp(34), dp(34)))
             addView(title)
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
-            addView(headerAvatar, LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(5) })
+            addView(headerAvatar, LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(4) })
             addView(tvNetStatus)
-            addView(tvCoins, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
-            addView(btnSound, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
-            addView(btnStats, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+            addView(tvCoins, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
             addView(btnRules, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
+            addView(btnSettings, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
             addView(btnBackLobby, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(4) })
         }
     }
@@ -408,7 +406,7 @@ class MainActivity : Activity() {
         })
 
         val ctaRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(10), 0, 0) }
-        ctaRow.addView(makeStyledButton("📡 局域网 / 蓝牙", "gold", 12.5f) { openNetDialog() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        ctaRow.addView(makeStyledButton("📡 好友联机大厅", "gold", 12.5f) { openNetDialog() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
         ctaRow.addView(makeStyledButton("🎁 领每日金豆", "jade", 12.5f) { claimDailyBonus() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(6) })
         hero.addView(ctaRow)
         root.addView(hero)
@@ -519,7 +517,7 @@ class MainActivity : Activity() {
 
                 val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 btnRow.addView(makeStyledButton("开局", "gold", 12f) { launchGame(m.id) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
-                btnRow.addView(makeStyledButton("联机", "jade", 12f) { openNetDialog(m.id) })
+                btnRow.addView(makeStyledButton("约局", "jade", 12f) { openNetDialog(m.id) })
                 card.addView(btnRow)
 
                 row.addView(card, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
@@ -576,8 +574,8 @@ class MainActivity : Activity() {
     }
 
     private fun dismissGameOverDialog() {
-        gameOverDialog?.dismiss()
-        gameOverDialog = null
+        gameOverOverlay?.let(::detachView)
+        gameOverOverlay = null
     }
 
     private fun showLobby() {
@@ -618,6 +616,7 @@ class MainActivity : Activity() {
     }
 
     private fun startTableFor(modeId: String) {
+        dismissGameOverDialog()
         // 主动开局 / 重开新局时清除旧断点
         clearCheckpoint()
         when {
@@ -665,35 +664,76 @@ class MainActivity : Activity() {
         val relief = StatsStore.tryClaimBankruptcyRelief(this, coins)
         val reliefNote = if (relief > 0) {
             addCoins(relief)
-            "\n\n🎁 触发破产保护：已自动发放 +3,000 救济金豆！"
+            " · 🎁 破产保护 +3,000"
         } else ""
         val sign = if (delta >= 0) "+" else ""
         dismissGameOverDialog()
-        gameOverDialog = AlertDialog.Builder(this)
-            .setTitle(if (won) "🏆 大获全胜！" else if (delta == 0) "🤝 和气流局" else "🍵 惜败一筹")
-            .setMessage("$desc\n\n本局金豆变化：$sign$delta$reliefNote")
-            .setPositiveButton("再来一局") { _, _ ->
-                gameOverDialog = null
-                val mode = currentMode ?: return@setPositiveButton
-                val targetView = targetTableFor(mode)
-                if (gameHost.visibility == View.VISIBLE && targetView.parent === gameHost) {
-                    checkBankruptcyRelief()
-                    cardTable.stopTimers()
-                    mjTable.stopTimers()
-                    if (netManager.isOnline && netManager.isHost) {
-                        netManager.broadcastStartGame(nickname, mode)
-                    }
-                    startTableFor(mode)
-                } else {
-                    launchGame(mode)
+
+        val title = if (won) "🏆 大获全胜！" else if (delta == 0) "🤝 和气流局" else "🍵 惜败一筹"
+        val deltaText = "$sign$delta 金豆"
+        val summary = desc.replace('\n', ' ').trim() + reliefNote
+
+        // 底部紧凑国风结算条：仅占屏幕最底部一小条，不覆全屏暗罩、不遮挡中上部对家亮出的牌面
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            elevation = dp(20).toFloat()
+            setPadding(dp(11), dp(8), dp(11), dp(8))
+            background = roundBg(0xEE0A251C.toInt(), 14, 0xD8D4AF37.toInt(), 1)
+        }
+        val infoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        infoCol.addView(TextView(this).apply {
+            text = "$title   $deltaText"
+            setTextColor(if (delta >= 0) Palette.GOLD_LIGHT else 0xFFFFB4A2.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            isSingleLine = true
+        })
+        infoCol.addView(TextView(this).apply {
+            text = summary
+            setTextColor(Palette.TEXT_SUB)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2), 0, 0)
+        })
+        overlay.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(8)
+        })
+
+        val btnAgain = makeStyledButton("再来一局", "gold", 12f) {
+            val mode = currentMode ?: return@makeStyledButton
+            val targetView = targetTableFor(mode)
+            dismissGameOverDialog()
+            if (gameHost.visibility == View.VISIBLE && targetView.parent === gameHost) {
+                checkBankruptcyRelief()
+                cardTable.stopTimers()
+                mjTable.stopTimers()
+                if (netManager.isOnline && netManager.isHost) {
+                    netManager.broadcastStartGame(nickname, mode)
                 }
+                startTableFor(mode)
+            } else {
+                launchGame(mode)
             }
-            .setNegativeButton("返回大厅") { _, _ ->
-                gameOverDialog = null
-                showLobby()
-            }
-            .setCancelable(false)
-            .show()
+        }
+        val btnLobby = makeStyledButton("返回大厅", "dark", 12f) {
+            showLobby()
+        }
+        overlay.addView(btnAgain, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+        overlay.addView(btnLobby)
+
+        gameHost.addView(overlay, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ).apply {
+            leftMargin = dp(8); rightMargin = dp(8); bottomMargin = dp(8)
+        })
+        gameOverOverlay = overlay
     }
 
     private fun openRulesDialog() {
@@ -705,24 +745,261 @@ class MainActivity : Activity() {
             四川血战108张开局定缺、仅碰杠不吃、血战到底；广东推倒胡136张胡牌自动买马；红中癞子4张红中万能百搭。
 
             ⚡ 拓展棋牌（跑得快 & 欢乐炸金花）
-            跑得快16张红桃3先出、有牌必管；炸金花三张暗牌闷跟、加注、随时开牌比大小。
+            跑得快16张黑桃3先出、有牌必管、报单顶大、仅最后一手可少带；炸金花三张暗牌闷跟、加注、随时开牌比大小。
         """.trimIndent()
-        AlertDialog.Builder(this)
-            .setTitle("雀鸣 · 玩法规则速览")
-            .setMessage(msg)
-            .setPositiveButton("知道了", null)
-            .show()
+        createQuemingMessageDialog("雀鸣 · 玩法规则速览", msg, positiveText = "知道了")
+    }
+
+    private fun currentVersionName(): String = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "3.1.0"
+    } catch (_: Throwable) {
+        "3.1.0"
+    }
+
+    private fun openBrowser(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        } catch (_: Exception) {
+            showMsg("无法打开浏览器，请检查链接或稍后重试")
+        }
+    }
+
+    private fun addSettingsSection(container: LinearLayout, title: String): LinearLayout {
+        container.addView(TextView(this).apply {
+            text = title
+            setTextColor(Palette.GOLD_LIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(10), dp(8), dp(10), dp(7))
+            background = roundBg(0x55D4AF37, 10, 0x88D4AF37.toInt(), 1)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(4), dp(10), dp(6))
+            background = roundBg(0x66000000, 10, 0x33D4AF37, 1)
+            container.addView(this, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) })
+        }
+    }
+
+    /** 适老高对比度切换后即时刷新大厅与牌桌视图。 */
+    private fun refreshVisualViews() {
+        renderLobbyCards()
+        lobbyView.invalidate()
+        cardTable.invalidate(); cardTable.postInvalidate()
+        mjTable.invalidate(); mjTable.postInvalidate()
+        zjhTable.invalidate(); zjhTable.postInvalidate()
+        rootLayout.invalidate()
+    }
+
+    /** 国风统一「设置与关于」弹窗：牌桌视听设置 + 双源检查更新 + 关于与开源链接。 */
+    private fun openSettingsDialog() {
+        val version = currentVersionName()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            setBackgroundColor(0xFF0A2019.toInt())
+        }
+
+        // 1. 牌桌与视听设置
+        val settingsBox = addSettingsSection(container, "🎴 牌桌与视听设置")
+        val toggleBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        settingsBox.addView(toggleBox)
+        fun renderToggles() {
+            toggleBox.removeAllViews()
+            val rows = listOf(
+                Triple("🔊 音效", SettingsStore.isSoundMuted(), {
+                    val muted = !SettingsStore.isSoundMuted()
+                    SettingsStore.setSoundMuted(this@MainActivity, muted)
+                    showMsg(if (muted) "音效已静音" else "音效已开启")
+                }),
+                Triple("🎙️ 语音播报", SettingsStore.isVoiceEnabled(), {
+                    val enabled = !SettingsStore.isVoiceEnabled()
+                    SettingsStore.setVoiceEnabled(this@MainActivity, enabled)
+                    showMsg(if (enabled) "语音播报已开启" else "语音播报已关闭")
+                }),
+                Triple("📳 触觉震动", SettingsStore.isVibrationEnabled(), {
+                    val enabled = !SettingsStore.isVibrationEnabled()
+                    SettingsStore.setVibrationEnabled(this@MainActivity, enabled)
+                    showMsg(if (enabled) "触觉震动已开启" else "触觉震动已关闭")
+                }),
+                Triple("👁️ 适老高对比度牌面", SettingsStore.isHighContrastSenior(), {
+                    val enabled = !SettingsStore.isHighContrastSenior()
+                    SettingsStore.setHighContrastSenior(this@MainActivity, enabled)
+                    refreshVisualViews()
+                    showMsg(if (enabled) "已开启适老高对比度牌面" else "已关闭适老高对比度牌面")
+                })
+            )
+            rows.forEach { (title, enabled, onClick) ->
+                val label = "$title：${if (enabled) "已开启" else "已关闭"}"
+                toggleBox.addView(
+                    makeStyledButton(label, if (enabled) "jade" else "dark", 12.5f) {
+                        onClick()
+                        renderToggles()
+                    },
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) }
+                )
+            }
+        }
+        renderToggles()
+
+        // 2. 检查更新（仅用户主动点击触发，绝不后台静默偷跑流量）
+        val updateBox = addSettingsSection(container, "🔄 检查更新")
+        val tvUpdateStatus = TextView(this).apply {
+            text = "当前版本：v$version\n点击「检查更新」手动查询国内高速源 / GitHub Releases"
+            setTextColor(Palette.TEXT_SUB)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(2), 0, dp(2), dp(8))
+        }
+        updateBox.addView(tvUpdateStatus)
+        lateinit var btnCheckUpdate: TextView
+        btnCheckUpdate = makeStyledButton("🔄 检查更新", "gold", 12.5f) {
+            btnCheckUpdate.setEnabledStyled(false)
+            tvUpdateStatus.text = "🔄 正在检查更新（国内高速源优先）…"
+            UpdateChecker.checkAsync(version) { result ->
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    btnCheckUpdate.setEnabledStyled(true)
+                    when (result) {
+                        is UpdateChecker.UpdateResult.HasUpdate -> {
+                            val info = result.info
+                            tvUpdateStatus.text = "🎉 发现新版本 v${info.versionName}（${info.sourceLabel}）"
+                            createQuemingMessageDialog(
+                                title = "🎉 发现新版本 v${info.versionName}",
+                                message = "来源：${info.sourceLabel}\n当前版本：v$version\n\n" +
+                                    "更新日志：\n${info.changelog.ifBlank { "暂无更新日志" }}\n\n" +
+                                    "下载地址：${info.downloadUrl}",
+                                positiveText = "🌐 前往浏览器下载",
+                                onPositive = { openBrowser(info.downloadUrl) },
+                                negativeText = "稍后再说"
+                            )
+                        }
+                        is UpdateChecker.UpdateResult.UpToDate -> {
+                            tvUpdateStatus.text = "✅ 已是最新版本（v${result.currentVersion} · ${result.sourceLabel}）"
+                            showMsg("已是最新版本")
+                        }
+                        is UpdateChecker.UpdateResult.Failed -> {
+                            tvUpdateStatus.text = "⚠️ ${result.reason}"
+                            showMsg(result.reason)
+                        }
+                    }
+                }
+            }
+        }
+        updateBox.addView(btnCheckUpdate, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+
+        // 3. 关于雀鸣
+        val aboutBox = addSettingsSection(container, "🏮 关于雀鸣")
+        aboutBox.addView(TextView(this).apply {
+            text = "雀鸣 · 纯原生 Kotlin 离线国风棋牌\n" +
+                "版本 v$version · MIT 开源协议\n\n" +
+                "纯本地零追踪隐私承诺：牌局、昵称与设置仅保存在本机，不上传任何个人信息，无第三方 SDK，无后台静默联网。"
+            setTextColor(Palette.TEXT_SUB)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
+        val linkRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        linkRow.addView(makeStyledButton("🌐 访问主页", "jade", 11.5f) {
+            openBrowser("https://ncxiaofeng.top")
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        linkRow.addView(makeStyledButton("💻 GitHub 仓库", "dark", 11.5f) {
+            openBrowser("https://github.com/ncxiaofeng/queming")
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
+        aboutBox.addView(linkRow)
+
+        createQuemingDialog("⚙️ 设置与关于", container, positiveText = "完成")
     }
 
     private fun openNetDialog(defaultMode: String = "ddz-classic") {
+        // 全 8 款玩法均支持局域网/蓝牙联机（空位补 ZjhAi / 对应 AI）
+        val onlineModes = GAME_CATALOG
         var activeTab = "lan"
-        var selectedMode = defaultMode
+        var selectedMode = if (onlineModes.any { it.id == defaultMode }) defaultMode else "ddz-classic"
+        var btnStart: TextView? = null
+        lateinit var renderBody: () -> Unit
+
+        fun selectedMeta() = onlineModes.find { it.id == selectedMode } ?: onlineModes.first()
+        fun startButtonText() = "开始《${selectedMeta().title}》（空位补AI）"
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
             setBackgroundColor(Palette.BG_CARD)
         }
+
+        // 顶部「当前联机玩法」区块：显式展示当前玩法 + 横向胶囊一键切换
+        val tvSelectedMode = TextView(this).apply {
+            setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(3))
+        }
+        val tvModeHint = TextView(this).apply {
+            setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(0, 0, 0, dp(8))
+        }
+        val modeCapsuleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val capsuleViews = mutableListOf<Pair<String, TextView>>()
+
+        fun refreshModeUi() {
+            val meta = selectedMeta()
+            tvSelectedMode.text = "当前玩法：${meta.emblem} ${meta.title}"
+            tvModeHint.text = "建房广播与开局均按「${meta.title}」进行，可与好友同步切换"
+            capsuleViews.forEach { (id, cap) ->
+                val active = id == selectedMode
+                cap.setTextColor(if (active) Palette.TEXT_DARK else Palette.GOLD_LIGHT)
+                cap.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+                cap.background = if (active) {
+                    gradBg(0xFFF3D277.toInt(), 0xFFB8861B.toInt(), 99, 0xAAFFF2C6.toInt(), 1)
+                } else {
+                    roundBg(0x7709261D, 99, 0x55D4AF37, 1)
+                }
+            }
+            btnStart?.text = startButtonText()
+        }
+
+        val modeBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundBg(0x66052E22, 12, Palette.GOLD_MAIN, 1)
+        }
+        modeBox.addView(TextView(this).apply {
+            text = "当前联机玩法"
+            setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD); setPadding(0, 0, 0, dp(5))
+        })
+        modeBox.addView(tvSelectedMode)
+        modeBox.addView(tvModeHint)
+        onlineModes.forEachIndexed { idx, m ->
+            val cap = TextView(this).apply {
+                text = "${m.emblem} ${m.title}"
+                isSingleLine = true
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setOnClickListener {
+                    selectedMode = m.id
+                    refreshModeUi()
+                    renderBody()
+                }
+            }
+            modeCapsuleRow.addView(cap, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { if (idx > 0) leftMargin = dp(6) })
+            capsuleViews.add(m.id to cap)
+        }
+        modeBox.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(modeCapsuleRow)
+        })
+        container.addView(modeBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
 
         // Tabs
         val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(10)) }
@@ -764,26 +1041,49 @@ class MainActivity : Activity() {
         container.addView(tvChat)
         container.addView(chatRow)
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("雀鸣联机中心")
-            .setView(ScrollView(this).apply { addView(container) })
-            .setPositiveButton("空位补AI开局") { _, _ ->
+        val initialPositiveText = startButtonText()
+        val dialog = createQuemingDialog(
+            title = "雀鸣联机中心",
+            contentView = container,
+            positiveText = initialPositiveText,
+            onPositive = {
                 netManager.broadcastStartGame(nickname, selectedMode)
                 launchGame(selectedMode)
+            },
+            negativeText = "关闭"
+        )
+        fun findTextButton(view: View?, text: String): TextView? {
+            if (view == null) return null
+            if (view is TextView && view.text?.toString() == text) return view
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    findTextButton(view.getChildAt(i), text)?.let { return it }
+                }
             }
-            .setNegativeButton("关闭", null)
-            .create()
+            return null
+        }
+        btnStart = findTextButton(dialog.window?.decorView, initialPositiveText)?.apply {
+            isSingleLine = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
 
-        fun renderBody() {
+        renderBody = {
             bodyBox.removeAllViews()
             tvPeers.text = "当前席位：${(listOf("$nickname(我)") + netManager.peers).joinToString(" · ")}"
             tvChat.text = netManager.chatLogs.takeLast(6).joinToString("\n")
 
             if (activeTab == "lan") {
                 val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                r1.addView(makeStyledButton("🏠 一键建房", "gold", 12f) { netManager.startLanHost(nickname) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+                r1.addView(makeStyledButton("🏠 一键建房", "gold", 12f) {
+                    netManager.startLanHost(nickname, selectedMeta().title)
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
                 r1.addView(makeStyledButton("🔍 自动搜房", "jade", 12f) { netManager.startLanDiscovery() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { leftMargin = dp(5) })
                 bodyBox.addView(r1)
+                bodyBox.addView(TextView(this).apply {
+                    text = "🏠 建房将广播玩法：${selectedMeta().emblem} ${selectedMeta().title}"
+                    setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    setPadding(dp(2), dp(5), dp(2), 0)
+                })
 
                 if (netManager.hostShortCode.isNotEmpty()) {
                     val hostRow = LinearLayout(this).apply {
@@ -827,7 +1127,11 @@ class MainActivity : Activity() {
                         background = roundBg(0x55000000, 9, 0x55D4AF37, 1)
                     }
                     row.addView(TextView(this).apply {
-                        text = "🏠 ${room.hostName}的牌桌\n房号 ${room.code} · ${room.ip}"
+                        text = if (room.modeTitle.isNotBlank()) {
+                            "🏠 ${room.hostName} · ${room.modeTitle}\n房号 ${room.code} · ${room.ip}"
+                        } else {
+                            "🏠 ${room.hostName}的牌桌\n房号 ${room.code} · ${room.ip}"
+                        }
                         setTextColor(Palette.TEXT_MAIN); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                     row.addView(makeStyledButton("一键加入", "gold", 11.5f) { netManager.connectLan(room.ip, nickname) })
@@ -874,8 +1178,8 @@ class MainActivity : Activity() {
         netDialogRefresh = { renderBody() }
         dialog.setOnDismissListener { netDialogRefresh = null }
 
+        refreshModeUi()
         renderBody()
-        dialog.show()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
@@ -894,13 +1198,11 @@ class MainActivity : Activity() {
     }
 
     private fun openProfileDialog() {
-        val scroll = ScrollView(this)
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
             setBackgroundColor(0xFF0A2019.toInt())
         }
-        scroll.addView(box)
 
         // Top preview + gallery picker
         val topRow = LinearLayout(this).apply {
@@ -990,9 +1292,11 @@ class MainActivity : Activity() {
         rebuildPresets()
         box.addView(presetGrid)
 
-        val dlg = AlertDialog.Builder(this)
-            .setView(scroll)
-            .setPositiveButton("保存名片") { _, _ ->
+        val dlg = createQuemingDialog(
+            title = "个人名片",
+            contentView = box,
+            positiveText = "保存名片",
+            onPositive = {
                 val n = etNick.text.toString().trim().take(10)
                 if (n.isNotEmpty()) {
                     nickname = n
@@ -1000,11 +1304,10 @@ class MainActivity : Activity() {
                 }
                 refreshAllProfiles()
                 showMsg("名片已更新：$nickname")
-            }
-            .setNegativeButton("关闭", null)
-            .create()
+            },
+            negativeText = "关闭"
+        )
         dlg.setOnDismissListener { dialogPreviewAvatar = null }
-        dlg.show()
     }
 
     @Suppress("DEPRECATION")
@@ -1062,10 +1365,11 @@ class MainActivity : Activity() {
             clearCheckpoint()
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("发现未完成的牌局（$modeTitle），是否继续？")
-            .setMessage("上次离桌时已保存断点，继续牌局将恢复牌面与当前回合。")
-            .setPositiveButton("继续牌局") { _, _ ->
+        createQuemingMessageDialog(
+            title = "发现未完成的牌局（$modeTitle），是否继续？",
+            message = "上次离桌时已保存断点，继续牌局将恢复牌面与当前回合。",
+            positiveText = "继续牌局",
+            onPositive = {
                 launchGame(cp.mode)
                 val restored = when {
                     cp is CardCheckpoint -> cardTable.restoreCheckpoint(cp)
@@ -1077,19 +1381,21 @@ class MainActivity : Activity() {
                     clearCheckpoint()
                     showMsg("断点恢复失败，已开启新局")
                 }
-            }
-            .setNegativeButton("放弃并清空") { _, _ ->
+            },
+            negativeText = "放弃并清空",
+            onNegative = {
                 clearCheckpoint()
                 showMsg("已清空断点存档")
-            }
-            .setCancelable(false)
-            .show()
+            },
+            cancelable = false
+        )
     }
 
     override fun onDestroy() {
         cardTable.stopTimers()
         mjTable.stopTimers()
         VoiceEngine.release()
+        SoundFx.release()
         netManager.destroy()
         super.onDestroy()
     }

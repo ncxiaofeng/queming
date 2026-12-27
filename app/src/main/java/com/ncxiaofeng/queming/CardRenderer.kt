@@ -12,6 +12,20 @@ import kotlin.math.sin
 
 data class AvatarPreset(val icon: String, val name: String, val bgTop: Int, val bgBot: Int)
 
+/** 牌面视觉配置：适老高对比度模式由设置中心读写并联动全局刷新（默认关闭，保持木刻国风不变）。 */
+object CardVisualConfig {
+    @Volatile var highContrastSenior: Boolean = false
+
+    const val SENIOR_WHITE = 0xFFFFFFFF.toInt()
+    const val SENIOR_IVORY = 0xFFF8FAFC.toInt()
+    const val SENIOR_RED = 0xFFB91C1C.toInt()
+    const val SENIOR_BLACK = 0xFF0B0F19.toInt()
+    const val SENIOR_GREEN = 0xFF065F46.toInt()
+    const val SENIOR_BLUE = 0xFF1E3A8A.toInt()
+    const val CORNER_SCALE = 1.18f
+    const val TILE_TEXT_SCALE = 1.12f
+}
+
 object ProfileStore {
     val PRESETS = listOf(
         AvatarPreset("🐼", "熊猫雅客", 0xFF14532D.toInt(), 0xFF052E16.toInt()),
@@ -252,6 +266,7 @@ class PlayingCardView(
         val h = height.toFloat()
         if (w <= 2f || h <= 2f) return
         val rad = (w * 0.11f).coerceIn(context.dp(4).toFloat(), context.dp(8).toFloat())
+        val hc = CardVisualConfig.highContrastSenior
 
         rect.set(1.2f, 1.2f, w - 1.2f, h - 1.2f)
 
@@ -273,10 +288,15 @@ class PlayingCardView(
 
             borderPaint.color = when {
                 isSelected -> 0xFFF5C842.toInt()
+                hc -> CardVisualConfig.SENIOR_BLACK
                 isLaizi && !faceDown -> Palette.GOLD_MAIN
                 else -> 0xFFB8AB8E.toInt()
             }
-            borderPaint.strokeWidth = if (isSelected) context.dp(2).toFloat() else context.dp(1).toFloat()
+            borderPaint.strokeWidth = when {
+                isSelected -> context.dp(if (hc) 3 else 2).toFloat()
+                hc -> context.dp(2).toFloat()
+                else -> context.dp(1).toFloat()
+            }
             canvas.drawRoundRect(rect, rad, rad, borderPaint)
 
             if (isLaizi && !faceDown) drawLaiziSeal(canvas, w)
@@ -288,23 +308,38 @@ class PlayingCardView(
             return
         }
 
-        // Matching antique vintage ivory card stock (seamless with JQK & Joker artwork!)
-        val topCol = if (isLaizi) 0xFFFFF9DC.toInt() else 0xFFFAF5E8.toInt()
-        val botCol = if (isLaizi) 0xFFFDE68A.toInt() else 0xFFEDE4CE.toInt()
-        bgPaint.shader = LinearGradient(0f, 0f, 0f, h, topCol, botCol, Shader.TileMode.CLAMP)
+        // 适老高对比度：纯白牌底 + 深色加粗外框；默认保持木刻国风象牙渐变
+        if (hc) {
+            bgPaint.shader = null
+            bgPaint.color = CardVisualConfig.SENIOR_WHITE
+        } else {
+            val topCol = if (isLaizi) 0xFFFFF9DC.toInt() else 0xFFFAF5E8.toInt()
+            val botCol = if (isLaizi) 0xFFFDE68A.toInt() else 0xFFEDE4CE.toInt()
+            bgPaint.shader = LinearGradient(0f, 0f, 0f, h, topCol, botCol, Shader.TileMode.CLAMP)
+        }
         canvas.drawRoundRect(rect, rad, rad, bgPaint)
         bgPaint.shader = null
 
         // Outer border (golden highlight when selected)
         borderPaint.color = when {
             isSelected -> 0xFFF5C842.toInt()
+            hc -> CardVisualConfig.SENIOR_BLACK
             isLaizi -> Palette.GOLD_MAIN
             else -> 0xFFB8AB8E.toInt()
         }
-        borderPaint.strokeWidth = if (isSelected) context.dp(2).toFloat() else context.dp(1).toFloat()
+        borderPaint.strokeWidth = when {
+            isSelected -> context.dp(if (hc) 3 else 2).toFloat()
+            hc -> context.dp(2).toFloat()
+            else -> context.dp(1).toFloat()
+        }
         canvas.drawRoundRect(rect, rad, rad, borderPaint)
 
-        val suitCol = if (card.isRed) 0xFFBE2026.toInt() else 0xFF1B2028.toInt()
+        val suitCol = when {
+            hc && card.isRed -> CardVisualConfig.SENIOR_RED
+            hc -> CardVisualConfig.SENIOR_BLACK
+            card.isRed -> 0xFFBE2026.toInt()
+            else -> 0xFF1B2028.toInt()
+        }
         pipPaint.color = suitCol
         textPaint.color = suitCol
 
@@ -386,9 +421,13 @@ class PlayingCardView(
 
     private fun drawCornerIndices(canvas: Canvas, w: Float, h: Float, c: PlayingCard, col: Int) {
         val lbl = CardRules.rankLabel(c.rank)
+        val hc = CardVisualConfig.highContrastSenior
+        val scale = if (hc) CardVisualConfig.CORNER_SCALE else 1f
         val cx = w * 0.185f
-        val rankSize = (w * (if (lbl == "10") 0.215f else 0.255f)).coerceIn(context.dp(9).toFloat(), context.dp(16).toFloat())
-        val pipSize = (w * 0.155f).coerceIn(context.dp(6).toFloat(), context.dp(11).toFloat())
+        val rankSize = (w * (if (lbl == "10") 0.215f else 0.255f) * scale)
+            .coerceIn(context.dp(if (hc) 11 else 9).toFloat(), context.dp(if (hc) 19 else 16).toFloat())
+        val pipSize = (w * 0.155f * scale)
+            .coerceIn(context.dp(if (hc) 7 else 6).toFloat(), context.dp(if (hc) 13 else 11).toFloat())
 
         textPaint.color = col
         textPaint.textAlign = Paint.Align.CENTER
@@ -495,12 +534,19 @@ class PlayingCardView(
     }
 
     private fun drawJokerFace(canvas: Canvas, w: Float, h: Float, isBig: Boolean) {
-        val mainCol = if (isBig) 0xFFC81E2B.toInt() else 0xFF1E293B.toInt()
+        val hc = CardVisualConfig.highContrastSenior
+        val mainCol = when {
+            hc && isBig -> CardVisualConfig.SENIOR_RED
+            hc -> CardVisualConfig.SENIOR_BLACK
+            isBig -> 0xFFC81E2B.toInt()
+            else -> 0xFF1E293B.toInt()
+        }
         val accentCol = if (isBig) Palette.GOLD_MAIN else 0xFF64748B.toInt()
 
         // Vertical corner label (大 / 王 or 小 / 王)
         val cx = w * 0.175f
-        val sz = (w * 0.21f).coerceIn(context.dp(8).toFloat(), context.dp(13).toFloat())
+        val sz = (w * 0.21f * if (hc) CardVisualConfig.CORNER_SCALE else 1f)
+            .coerceIn(context.dp(if (hc) 10 else 8).toFloat(), context.dp(if (hc) 16 else 13).toFloat())
         textPaint.color = mainCol
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = sz
@@ -669,6 +715,7 @@ class MahjongTileView(
         if (w <= 2f || h <= 2f) return
         val rad = (w * 0.14f).coerceIn(3f, context.dp(6).toFloat())
         val jadeTopH = (h * 0.13f).coerceAtLeast(3f)
+        val hc = CardVisualConfig.highContrastSenior
 
         // 1. 3D Emerald Jade Back Layer (visible at top edge)
         rect.set(1f, 1f, w - 1f, h - 1f)
@@ -679,20 +726,24 @@ class MahjongTileView(
         // 2. Carved Ivory Front Face (offset below jade rim)
         val faceTop = jadeTopH
         val faceRect = RectF(1.5f, faceTop, w - 1.5f, h - 1.5f)
-        val ivTop = if (isLaizi) 0xFFFFF9DC.toInt() else 0xFFFAF5E8.toInt()
-        val ivBot = if (isLaizi) 0xFFFDE68A.toInt() else 0xFFE8DEC6.toInt()
+        val ivTop = if (hc) CardVisualConfig.SENIOR_WHITE else if (isLaizi) 0xFFFFF9DC.toInt() else 0xFFFAF5E8.toInt()
+        val ivBot = if (hc) CardVisualConfig.SENIOR_IVORY else if (isLaizi) 0xFFFDE68A.toInt() else 0xFFE8DEC6.toInt()
         fillPaint.shader = LinearGradient(0f, faceTop, 0f, h, ivTop, ivBot, Shader.TileMode.CLAMP)
         canvas.drawRoundRect(faceRect, rad * 0.85f, rad * 0.85f, fillPaint)
         fillPaint.shader = null
 
         // Subtle recessed inner bevel on ivory face
-        strokePaint.color = 0x55C7B899
-        strokePaint.strokeWidth = 1f
+        strokePaint.color = if (hc) 0xFF475569.toInt() else 0x55C7B899
+        strokePaint.strokeWidth = if (hc) 1.4f else 1f
         canvas.drawRoundRect(RectF(faceRect.left + 2f, faceRect.top + 2f, faceRect.right - 2f, faceRect.bottom - 2f), rad * 0.65f, rad * 0.65f, strokePaint)
 
         // Outer border (golden halo when selected or last discard)
-        strokePaint.color = if (isSelected || isHighlighted) 0xFFFACC15.toInt() else 0xFF0A4732.toInt()
-        strokePaint.strokeWidth = if (isSelected || isHighlighted) context.dp(2).toFloat() else 1.2f
+        strokePaint.color = if (isSelected || isHighlighted) 0xFFFACC15.toInt()
+        else if (hc) CardVisualConfig.SENIOR_BLACK
+        else 0xFF0A4732.toInt()
+        strokePaint.strokeWidth = if (isSelected || isHighlighted) context.dp(if (hc) 3 else 2).toFloat()
+        else if (hc) context.dp(2).toFloat()
+        else 1.2f
         canvas.drawRoundRect(rect, rad, rad, strokePaint)
 
         // 3. Traditional Tile Artwork inside faceRect
@@ -724,19 +775,26 @@ class MahjongTileView(
         }
     }
 
+    private val isHighContrast: Boolean get() = CardVisualConfig.highContrastSenior
+    private val tileTextScale: Float get() = if (isHighContrast) CardVisualConfig.TILE_TEXT_SCALE else 1f
+    private fun inkCol(): Int = if (isHighContrast) CardVisualConfig.SENIOR_BLACK else 0xFF1E293B.toInt()
+    private fun redCol(): Int = if (isHighContrast) CardVisualConfig.SENIOR_RED else 0xFFDC2626.toInt()
+    private fun greenCol(): Int = if (isHighContrast) CardVisualConfig.SENIOR_GREEN else 0xFF047857.toInt()
+    private fun blueCol(): Int = if (isHighContrast) CardVisualConfig.SENIOR_BLUE else 0xFF1D4ED8.toInt()
+
     private fun drawWan(canvas: Canvas, v: Int, l: Float, t: Float, r: Float, b: Float) {
         val cx = (l + r) / 2f
         val ah = b - t
         val aw = r - l
         // Top Chinese numeral in deep navy-ink
-        textPaint.color = 0xFF1E293B.toInt()
-        textPaint.textSize = min(aw * 0.88f, ah * 0.44f)
+        textPaint.color = inkCol()
+        textPaint.textSize = min(aw * 0.88f, ah * 0.44f) * tileTextScale
         var fm = textPaint.fontMetrics
         canvas.drawText(MjRules.CN_NUM[v], cx, t + ah * 0.26f - (fm.ascent + fm.descent) / 2f, textPaint)
 
         // Bottom 萬 in classic vermilion red
-        textPaint.color = 0xFFB91C1C.toInt()
-        textPaint.textSize = min(aw * 0.92f, ah * 0.48f)
+        textPaint.color = if (isHighContrast) CardVisualConfig.SENIOR_RED else 0xFFB91C1C.toInt()
+        textPaint.textSize = min(aw * 0.92f, ah * 0.48f) * tileTextScale
         fm = textPaint.fontMetrics
         canvas.drawText("萬", cx, t + ah * 0.74f - (fm.ascent + fm.descent) / 2f, textPaint)
     }
@@ -748,20 +806,20 @@ class MahjongTileView(
         val ah = b - t
         if (v == 7) {
             // Classic 白板 (double cobalt-blue rectangular carved frame)
-            strokePaint.color = 0xFF1D4ED8.toInt()
-            strokePaint.strokeWidth = (aw * 0.08f).coerceAtLeast(1.4f)
+            strokePaint.color = blueCol()
+            strokePaint.strokeWidth = (aw * 0.08f).coerceAtLeast(if (isHighContrast) 1.8f else 1.4f)
             canvas.drawRoundRect(RectF(l + aw * 0.06f, t + ah * 0.06f, r - aw * 0.06f, b - ah * 0.06f), 3f, 3f, strokePaint)
-            strokePaint.strokeWidth = (aw * 0.04f).coerceAtLeast(0.9f)
+            strokePaint.strokeWidth = (aw * 0.04f).coerceAtLeast(if (isHighContrast) 1.2f else 0.9f)
             canvas.drawRoundRect(RectF(l + aw * 0.18f, t + ah * 0.16f, r - aw * 0.18f, b - ah * 0.16f), 2f, 2f, strokePaint)
             return
         }
         val ch = if (v == 6) "發" else (MjRules.HONORS[v] ?: "中")
         textPaint.color = when (v) {
-            5 -> 0xFFDC2626.toInt() // 中 crimson
-            6 -> 0xFF047857.toInt() // 發 emerald
-            else -> 0xFF1E293B.toInt() // 东南西北 deep ink
+            5 -> redCol() // 中 crimson
+            6 -> greenCol() // 發 emerald
+            else -> inkCol() // 东南西北 deep ink
         }
-        textPaint.textSize = min(aw * 1.05f, ah * 0.68f)
+        textPaint.textSize = min(aw * 1.05f, ah * 0.68f) * tileTextScale
         val fm = textPaint.fontMetrics
         canvas.drawText(ch, cx, cy - (fm.ascent + fm.descent) / 2f, textPaint)
     }
@@ -780,9 +838,9 @@ class MahjongTileView(
         val ah = b - t
         val cx = (l + r) / 2f
         val cy = (t + b) / 2f
-        val green = 0xFF047857.toInt()
-        val blue = 0xFF1D4ED8.toInt()
-        val red = 0xFFDC2626.toInt()
+        val green = greenCol()
+        val blue = blueCol()
+        val red = redCol()
 
         if (v == 1) {
             // Ornate 1筒 floral medallion
@@ -862,9 +920,9 @@ class MahjongTileView(
         val ah = b - t
         val cx = (l + r) / 2f
         val cy = (t + b) / 2f
-        val green = 0xFF047857.toInt()
-        val red = 0xFFDC2626.toInt()
-        val blue = 0xFF1D4ED8.toInt()
+        val green = greenCol()
+        val red = redCol()
+        val blue = blueCol()
 
         if (v == 1) {
             // Stylized 1条 (幺鸡 / jade-and-crimson sparrow crest)

@@ -1,6 +1,5 @@
 package com.ncxiaofeng.queming
 
-import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -16,7 +15,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -103,21 +101,11 @@ object StatsStore {
         val hus = sp.getInt("total_hus", 0)
         val bombs = sp.getInt("total_bombs", 0)
 
-        val scroll = ScrollView(ctx)
         val root = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ctx.dp(16), ctx.dp(14), ctx.dp(16), ctx.dp(14))
             setBackgroundColor(0xFF0A221A.toInt())
         }
-        scroll.addView(root)
-
-        root.addView(TextView(ctx).apply {
-            text = "🏆 雀鸣战绩簿 · $nickname"
-            setTextColor(Palette.GOLD_LIGHT)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-            setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, ctx.dp(10))
-        })
 
         // KPI Row 1
         fun makeKpiRow(items: List<Pair<String, String>>): LinearLayout {
@@ -199,10 +187,7 @@ object StatsStore {
             setPadding(0, ctx.dp(8), 0, 0)
         })
 
-        AlertDialog.Builder(ctx)
-            .setView(scroll)
-            .setPositiveButton("确定", null)
-            .show()
+        ctx.createQuemingDialog("🏆 雀鸣战绩簿 · $nickname", root, positiveText = "确定")
     }
 }
 
@@ -210,8 +195,12 @@ object StatsStore {
  * Haptic Feedback + Particle / Comet / Fireworks Overlay View for Big Plays!
  */
 object TableFx {
+    /** 设置中心「触觉震动」开关，关闭后跳过所有震动反馈。 */
+    @Volatile var vibrationEnabled: Boolean = true
+
     @Suppress("DEPRECATION")
     fun vibrate(ctx: Context, heavy: Boolean) {
+        if (!vibrationEnabled) return
         try {
             val dur = if (heavy) 85L else 35L
             val amp = if (heavy) 210 else 110

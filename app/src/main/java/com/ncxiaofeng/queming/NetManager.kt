@@ -63,6 +63,8 @@ class NetManager(private val activity: Activity) {
     var onChatMessage: ((String, String) -> Unit)? = null
     var onGameAction: ((JSONObject) -> Unit)? = null
     var onPeerJoined: ((String) -> Unit)? = null
+    /** 3 次退避重连均失败后的兜底提示（可继续单机或开启 AI 托管）。 */
+    var onDisconnectedFallback: ((String) -> Unit)? = null
     private val clientId: String = UUID.randomUUID().toString()
     val isHost: Boolean get() = lanHosting || btHosting
     val isOnline: Boolean get() = peerRegistry.isOnline
@@ -81,6 +83,22 @@ class NetManager(private val activity: Activity) {
     @Volatile private var lanHosting = false
     @Volatile private var lanScanning = false
     @Volatile private var keepAliveRunning = false
+
+    // 客户端断线自动退避重连状态
+    private class ConnectTarget(
+        val kind: String, // lan | bt
+        val myName: String,
+        val ip: String = "",
+        val address: String = "",
+        val devName: String = ""
+    )
+    @Volatile private var lastTarget: ConnectTarget? = null
+    @Volatile private var manualDisconnect = false
+    @Volatile private var reconnectRunning = false
+    @Volatile private var activeClientLanSock: Socket? = null
+    @Volatile private var activeClientBtSock: BluetoothSocket? = null
+    private var reconnectPolicy: ReconnectPolicy? = null
+    private var reconnectThread: Thread? = null
 
     // Wi-Fi MulticastLock（建房与搜房各自独立持有，避免提前互相释放）
     private var hostMulticastLock: WifiManager.MulticastLock? = null
@@ -128,6 +146,113 @@ class NetManager(private val activity: Activity) {
 
     private fun closeQuietly(c: Closeable?) {
         try { c?.close() } catch (_: Exception) {}
+    }
+
+    /** 主动断开/发起新连接时取消旧重连，避免幽灵重连。 */
+    @Synchronized
+    private fun cancelReconnect() {
+        manualDisconnect = true
+        reconnectPolicy?.cancel()
+        reconnectPolicy = null
+        reconnectRunning = false
+        activeClientLanSock = null
+        activeClientBtSock = null
+        reconnectThread?.let { try { it.interrupt() } catch (_: Exception) {} }
+        reconnectThread = null
+    }
+
+    /** 记录客户端最近一次主动连接目标，并允许该连接后续异常断开时自动重连。 */
+    @Synchronized
+    private fun markClientTarget(target: ConnectTarget) {
+        cancelReconnect()
+        lastTarget = target
+        manualDisconnect = false
+    }
+
+    private fun tryConnectTarget(target: ConnectTarget): Boolean {
+        return try {
+            when (target.kind) {
+                "lan" -> {
+                    val sock = Socket()
+                    sock.connect(InetSocketAddress(target.ip, LAN_TCP_PORT), 4000)
+                    attachLanSocket(sock, relay = false, myName = target.myName)
+                    activeClientLanSock === sock
+                }
+                "bt" -> {
+                    val adapter = btAdapter ?: return false
+                    if (adapter.isDiscovering) adapter.cancelDiscovery()
+                    btHosting = false
+                    closeQuietly(btServer)
+                    btServer = null
+                    val dev = adapter.getRemoteDevice(target.address)
+                    val sock = dev.createRfcommSocketToServiceRecord(APP_UUID)
+                    sock.connect()
+                    attachBtSocket(sock, target.devName, target.myName, asHost = false)
+                    activeClientBtSock === sock
+                }
+                else -> false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** 客户端侧非主动断开后启动最多 3 次指数退避重连；成功恢复连接，失败回调兜底提示。 */
+    private fun scheduleReconnect(reason: String) {
+        val target = lastTarget ?: return
+        if (reconnectRunning || manualDisconnect || isHost) return
+        val policy = ReconnectPolicy()
+        synchronized(this) {
+            if (reconnectRunning || manualDisconnect || isHost) return
+            reconnectPolicy = policy
+            reconnectRunning = true
+            manualDisconnect = false
+        }
+        val worker = thread(isDaemon = true, name = "queming-reconnect") {
+            try {
+                addLog("系统", reason)
+                toast(reason)
+                var succeeded = false
+                while (!manualDisconnect && !isHost && !policy.isCancelled) {
+                    val delay = policy.nextDelayMs() ?: break
+                    val attempt = policy.attemptCount
+                    val waitMsg = "第 $attempt/3 次重连将在 ${delay / 1000} 秒后开始..."
+                    addLog("系统", waitMsg)
+                    toast(waitMsg)
+                    try {
+                        Thread.sleep(delay)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    if (manualDisconnect || isHost || policy.isCancelled) break
+                    val tryingMsg = "正在第 $attempt/3 次重连..."
+                    addLog("系统", tryingMsg)
+                    toast(tryingMsg)
+                    if (tryConnectTarget(target)) {
+                        succeeded = true
+                        addLog("系统", "重连成功，已恢复联机")
+                        toast("重连成功，已恢复联机")
+                        break
+                    }
+                }
+                if (!succeeded && !manualDisconnect && !policy.isCancelled) {
+                    addLog("系统", ReconnectPolicy.FALLBACK_MESSAGE)
+                    toast(ReconnectPolicy.FALLBACK_MESSAGE)
+                    activity.runOnUiThread { onDisconnectedFallback?.invoke(ReconnectPolicy.FALLBACK_MESSAGE) }
+                }
+            } finally {
+                synchronized(this@NetManager) {
+                    if (reconnectPolicy === policy) {
+                        reconnectPolicy = null
+                        reconnectRunning = false
+                        reconnectThread = null
+                    }
+                }
+            }
+        }
+        synchronized(this) {
+            if (reconnectPolicy === policy) reconnectThread = worker
+        }
     }
 
     private fun refreshMode() {
@@ -178,7 +303,7 @@ class NetManager(private val activity: Activity) {
         discoveryMulticastLock = null
     }
 
-    private fun registerNsdService(nickname: String, code: String, ip: String) {
+    private fun registerNsdService(nickname: String, code: String, ip: String, modeTitle: String = "") {
         val mgr = nsdManager ?: return
         unregisterNsdService()
         val info = NsdServiceInfo().apply {
@@ -188,6 +313,7 @@ class NetManager(private val activity: Activity) {
             setAttribute("nickname", nickname)
             setAttribute("code", code)
             setAttribute("ip", ip)
+            setAttribute("modeTitle", modeTitle)
         }
         val listener = object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(info: NsdServiceInfo) {}
@@ -216,10 +342,10 @@ class NetManager(private val activity: Activity) {
         }
     }
 
-    private fun addDiscoveredRoom(name: String, code: String, ip: String) {
+    private fun addDiscoveredRoom(name: String, code: String, ip: String, modeTitle: String = "") {
         if (ip.isBlank() || !NetProtocol.isValidIpv4(ip)) return
         if (discoveredLanRooms.none { it.ip == ip }) {
-            discoveredLanRooms.add(LanRoomInfo(name, code, ip))
+            discoveredLanRooms.add(LanRoomInfo(name, code, ip, modeTitle))
             notifyUi()
         }
     }
@@ -239,12 +365,13 @@ class NetManager(private val activity: Activity) {
                             val code = attrs["code"]?.toString() ?: ""
                             val nickname = attrs["nickname"]?.toString()?.trim()
                             val serviceName = resolved.serviceName?.trim()
+                            val modeTitle = attrs["modeTitle"]?.toString()?.trim() ?: ""
                             val name = when {
                                 !nickname.isNullOrBlank() -> nickname
                                 !serviceName.isNullOrBlank() -> serviceName
                                 else -> ip
                             }
-                            addDiscoveredRoom(name, code, ip)
+                            addDiscoveredRoom(name, code, ip, modeTitle)
                         }
                     })
                 } catch (_: Exception) {
@@ -345,7 +472,9 @@ class NetManager(private val activity: Activity) {
     }
 
     // ==================== NATIVE LAN ====================
-    fun startLanHost(nickname: String) {
+    fun startLanHost(nickname: String, modeTitle: String = "") {
+        cancelReconnect()
+        lastTarget = null
         thread(isDaemon = true) {
             try {
                 val ip = getLocalIpv4()
@@ -360,10 +489,11 @@ class NetManager(private val activity: Activity) {
                 hostShortCode = code
                 hostIp = ip
                 hostMulticastLock = acquireMulticastLock("queming_lan_host")
-                registerNsdService(nickname, code, ip)
+                registerNsdService(nickname, code, ip, modeTitle)
                 mode = "lan"
-                addLog("局域网", "房间已创建！6位短房号 $code ($ip)，正在广播...")
-                toast("建房成功！短房号：$code")
+                val modeSuffix = if (modeTitle.isNotBlank()) " · $modeTitle" else ""
+                addLog("局域网", "房间已创建！6位短房号 $code ($ip)$modeSuffix，正在广播...")
+                toast("建房成功！短房号：$code$modeSuffix")
                 syncKeepAlive()
                 notifyUi()
 
@@ -380,7 +510,7 @@ class NetManager(private val activity: Activity) {
                     try {
                         DatagramSocket().use { udp ->
                             udp.broadcast = true
-                            val payload = NetProtocol.formatUdpBeacon(nickname, code, ip).toByteArray(StandardCharsets.UTF_8)
+                            val payload = NetProtocol.formatUdpBeacon(nickname, code, ip, modeTitle).toByteArray(StandardCharsets.UTF_8)
                             val subnet = ip.substring(0, ip.lastIndexOf('.') + 1) + "255"
                             val b1 = InetAddress.getByName("255.255.255.255")
                             val b2 = InetAddress.getByName(subnet)
@@ -424,7 +554,7 @@ class NetManager(private val activity: Activity) {
                             udp.receive(pkt)
                             val msg = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8)
                             NetProtocol.parseUdpBeacon(msg)?.let { room ->
-                                addDiscoveredRoom(room.hostName, room.code, room.ip)
+                                addDiscoveredRoom(room.hostName, room.code, room.ip, room.modeTitle)
                             }
                         } catch (_: Exception) {}
                     }
@@ -445,6 +575,7 @@ class NetManager(private val activity: Activity) {
             toast("短房号或 IP 格式无效")
             return
         }
+        markClientTarget(ConnectTarget("lan", myName = myName, ip = ip))
         toast("正在直连 $ip...")
         thread(isDaemon = true) {
             try {
@@ -461,9 +592,12 @@ class NetManager(private val activity: Activity) {
 
     private fun attachLanSocket(sock: Socket, relay: Boolean, myName: String) {
         val connId = UUID.randomUUID().toString()
+        val isClient = !relay
+        if (isClient) activeClientLanSock = sock
         val out = try {
             sock.getOutputStream()
         } catch (e: Exception) {
+            if (isClient && activeClientLanSock === sock) activeClientLanSock = null
             closeQuietly(sock)
             toast("通道建立失败: ${e.message}")
             return
@@ -502,9 +636,14 @@ class NetManager(private val activity: Activity) {
                 lanOuts.remove(out)
                 closeQuietly(sock)
                 peerRegistry.unregister(connId)
+                val isCurrentClient = isClient && activeClientLanSock === sock
+                if (isCurrentClient) activeClientLanSock = null
                 refreshMode()
                 syncKeepAlive()
                 notifyUi()
+                if (isCurrentClient && !manualDisconnect && !isHost) {
+                    scheduleReconnect("局域网连接已断开，准备自动重连...")
+                }
             }
         }
     }
@@ -588,6 +727,8 @@ class NetManager(private val activity: Activity) {
     }
 
     fun startBtHost(myName: String) {
+        cancelReconnect()
+        lastTarget = null
         ensureBtPerms {
             try {
                 val adapter = btAdapter ?: return@ensureBtPerms
@@ -623,6 +764,7 @@ class NetManager(private val activity: Activity) {
     }
 
     fun connectBt(address: String, devName: String, myName: String) {
+        markClientTarget(ConnectTarget("bt", myName = myName, address = address, devName = devName))
         ensureBtPerms {
             toast("正在连接蓝牙设备 $devName...")
             thread(isDaemon = true) {
@@ -646,6 +788,8 @@ class NetManager(private val activity: Activity) {
 
     private fun attachBtSocket(sock: BluetoothSocket, peerName: String, myName: String, asHost: Boolean) {
         val connId = UUID.randomUUID().toString()
+        val isClient = !asHost
+        if (isClient) activeClientBtSock = sock
         try {
             closeQuietly(btSocket)
             btSocket = sock
@@ -655,6 +799,7 @@ class NetManager(private val activity: Activity) {
                 btSocket = null
                 btOut = null
             }
+            if (isClient && activeClientBtSock === sock) activeClientBtSock = null
             closeQuietly(sock)
             toast("蓝牙通道失败: ${e.message}")
             return
@@ -687,9 +832,14 @@ class NetManager(private val activity: Activity) {
                 }
                 closeQuietly(sock)
                 peerRegistry.unregister(connId)
+                val isCurrentClient = isClient && activeClientBtSock === sock
+                if (isCurrentClient) activeClientBtSock = null
                 refreshMode()
                 syncKeepAlive()
                 notifyUi()
+                if (isCurrentClient && !manualDisconnect && !isHost) {
+                    scheduleReconnect("蓝牙连接已断开，准备自动重连...")
+                }
             }
         }
     }
@@ -760,6 +910,8 @@ class NetManager(private val activity: Activity) {
     }
 
     fun destroy() {
+        cancelReconnect()
+        lastTarget = null
         lanHosting = false
         lanScanning = false
         btHosting = false

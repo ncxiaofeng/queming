@@ -1,6 +1,7 @@
 package com.ncxiaofeng.queming
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -103,5 +104,67 @@ class ZjhRulesTest {
         assertTrue(flush.score > straight.score)
         assertTrue(straight.score > pair.score)
         assertTrue(pair.score > highCard.score)
+    }
+
+    @Test
+    fun mixed235BeatsAnyTripleButSameSuit235DoesNot() {
+        val mixed235 = mixed(15, 3, 5)   // 不同花色 2-3-5 散牌
+        val aaa = mixed(14, 14, 14)
+        val kkk = sameSuit(13, 13, 13)
+        val _222 = mixed(15, 15, 15)
+        val flush235 = sameSuit(15, 3, 5) // 同花色 2-3-5 是金花，不触发吃豹子
+
+        assertEquals(0, ZjhRules.eval(mixed235).cat)
+        assertEquals(3, ZjhRules.eval(flush235).cat)
+        assertTrue(ZjhRules.isSpecial235(mixed235))
+        assertFalse(ZjhRules.isSpecial235(flush235))
+
+        assertTrue("235 吃 AAA", ZjhRules.compareHands(mixed235, aaa) > 0)
+        assertTrue("AAA 输给 235", ZjhRules.compareHands(aaa, mixed235) < 0)
+        assertTrue("235 吃 KKK", ZjhRules.compareHands(mixed235, kkk) > 0)
+        assertTrue("235 吃 222", ZjhRules.compareHands(mixed235, _222) > 0)
+        assertTrue("同花色 235（金花）不触发吃豹子，仍输给 AAA", ZjhRules.compareHands(flush235, aaa) < 0)
+    }
+
+    @Test
+    fun mixed235LosesToPairStraightFlushStraightFlushAndBiggerScatter() {
+        val mixed235 = mixed(15, 3, 5)
+        val pair = mixed(3, 3, 14)
+        val straight = mixed(4, 3, 15)
+        val flush = sameSuit(14, 12, 10)
+        val straightFlush = sameSuit(14, 13, 12)
+        val bigScatter = mixed(14, 13, 11)
+
+        assertTrue("235 输给对子", ZjhRules.compareHands(mixed235, pair) < 0)
+        assertTrue("235 输给顺子", ZjhRules.compareHands(mixed235, straight) < 0)
+        assertTrue("235 输给金花", ZjhRules.compareHands(mixed235, flush) < 0)
+        assertTrue("235 输给顺金", ZjhRules.compareHands(mixed235, straightFlush) < 0)
+        assertTrue("235 按普通最小散牌输给大散牌", ZjhRules.compareHands(mixed235, bigScatter) < 0)
+        assertTrue("大散牌胜 235", ZjhRules.compareHands(bigScatter, mixed235) > 0)
+        assertTrue("同牌力平局", ZjhRules.compareHands(mixed235, mixed(5, 15, 3)) == 0)
+        // 不破坏原有 eval 单张计分
+        assertTrue(ZjhRules.eval(mixed235).score < ZjhRules.eval(pair).score)
+    }
+
+    @Test
+    fun threeWayShowdownResolves235VersusTripleAndHigherHands() {
+        val mixed235 = mixed(15, 3, 5)
+        val aaa = mixed(14, 14, 14)
+        val lowScatter = mixed(9, 7, 4)
+        val pair = mixed(3, 3, 14)
+        val straightFlush = sameSuit(14, 13, 12)
+
+        // 235 与豹子同场且无人更大（另外两家仅为豹子或已弃牌）：235 胜出
+        assertEquals(0, ZjhRules.resolveShowdown(listOf(mixed235, aaa, mixed(15, 15, 15))))
+        assertEquals(2, ZjhRules.resolveShowdown(listOf(aaa, mixed(15, 15, 15), mixed235)))
+        assertEquals(0, ZjhRules.resolveShowdown(listOf(mixed235, aaa, lowScatter), booleanArrayOf(false, false, true)))
+        // 存在顺金/对子/更大散牌：先淘汰被 235 克制的豹子，再按传统顺位比较
+        assertEquals(2, ZjhRules.resolveShowdown(listOf(mixed235, aaa, straightFlush)))
+        assertEquals(1, ZjhRules.resolveShowdown(listOf(mixed235, pair, aaa)))
+        assertEquals(0, ZjhRules.resolveShowdown(listOf(lowScatter, aaa, mixed235)))
+        // 已弃牌座位不参与摊牌：顺金弃牌后仅剩 235 与豹子，235 胜
+        assertEquals(0, ZjhRules.resolveShowdown(listOf(mixed235, aaa, straightFlush), booleanArrayOf(false, false, true)))
+        // 235 弃牌后仅剩豹子与顺金，豹子按传统顺位胜出
+        assertEquals(1, ZjhRules.resolveShowdown(listOf(mixed235, aaa, straightFlush), booleanArrayOf(true, false, false)))
     }
 }

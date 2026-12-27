@@ -3,7 +3,7 @@ package com.ncxiaofeng.queming
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** 纯 Kotlin 局域网房间信息与蓝牙设备信息，可供 JVM 单测直接引用。 */
-data class LanRoomInfo(val hostName: String, val code: String, val ip: String)
+data class LanRoomInfo(val hostName: String, val code: String, val ip: String, val modeTitle: String = "")
 data class BtDeviceInfo(val name: String, val address: String, val bonded: Boolean)
 
 /**
@@ -56,13 +56,18 @@ object NetProtocol {
         return "${(v shr 24) and 0xFF}.${(v shr 16) and 0xFF}.${(v shr 8) and 0xFF}.${v and 0xFF}"
     }
 
-    /** 组装 UDP 广播帧：QUEMING|昵称|短房号|IP（昵称中的 '|' 被剔除）。 */
-    fun formatUdpBeacon(nickname: String, code: String, ip: String): String {
+    /**
+     * 组装 UDP 广播帧：QUEMING|昵称|短房号|IP[|玩法名]（昵称与玩法名中的 '|' 被剔除）。
+     * [modeTitle] 为空时保持旧版 4 段格式，向后兼容旧客户端。
+     */
+    fun formatUdpBeacon(nickname: String, code: String, ip: String, modeTitle: String = ""): String {
         val safe = nickname.replace("|", "")
-        return "$UDP_BEACON_PREFIX$safe|$code|$ip"
+        val base = "$UDP_BEACON_PREFIX$safe|$code|$ip"
+        val title = modeTitle.replace("|", "").trim()
+        return if (title.isEmpty()) base else "$base|$title"
     }
 
-    /** 解析 UDP 广播帧，非法帧返回 null。 */
+    /** 解析 UDP 广播帧，兼容旧版 4 段与新版 5 段（第 5 段为玩法名），非法帧返回 null。 */
     fun parseUdpBeacon(raw: String): LanRoomInfo? {
         if (!raw.startsWith(UDP_BEACON_PREFIX)) return null
         val parts = raw.split("|")
@@ -71,7 +76,8 @@ object NetProtocol {
         val code = parts[2]
         val ip = parts[3]
         if (name.isBlank() || code.isBlank() || !isValidIpv4(ip)) return null
-        return LanRoomInfo(name, code, ip)
+        val title = if (parts.size >= 5) parts[4].trim() else ""
+        return LanRoomInfo(name, code, ip, title)
     }
 }
 
@@ -132,5 +138,51 @@ class PeerRegistry {
         }
         peers.clear()
         peers.addAll(next)
+    }
+}
+
+/**
+ * 纯 Kotlin 断线指数退避重连策略：最多 3 次，退避 1000 / 2000 / 4000 ms。
+ * 线程安全，可供 JVM 单测直接验证；[cancel] 后立即停止后续重试。
+ */
+class ReconnectPolicy(val maxAttempts: Int = 3) {
+    companion object {
+        private const val BASE_DELAY_MS = 1000L
+        const val FALLBACK_MESSAGE = "联机已断开，可继续单机或开启托管"
+    }
+
+    @Volatile private var used = 0
+    @Volatile private var cancelled = false
+
+    val attemptCount: Int get() = used
+    val isCancelled: Boolean get() = cancelled
+    val isExhausted: Boolean get() = cancelled || used >= maxAttempts
+
+    /** 查询第 [attempt] 次（1-based）重试的退避时延；超限或已取消返回 null。 */
+    @Synchronized
+    fun nextDelayMs(attempt: Int): Long? {
+        if (cancelled || attempt < 1 || attempt > maxAttempts) return null
+        return BASE_DELAY_MS shl (attempt - 1)
+    }
+
+    /** 消费下一次重试配额并返回应等待的退避时延；取消或耗尽返回 null。 */
+    @Synchronized
+    fun nextDelayMs(): Long? {
+        if (cancelled || used >= maxAttempts) return null
+        val next = used + 1
+        val delay = nextDelayMs(next) ?: return null
+        used = next
+        return delay
+    }
+
+    @Synchronized
+    fun cancel() {
+        cancelled = true
+    }
+
+    @Synchronized
+    fun reset() {
+        cancelled = false
+        used = 0
     }
 }
