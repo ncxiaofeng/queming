@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.ncxiaofeng.queming"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.ncxiaofeng.queming"
         minSdk = 24
-        targetSdk = 34
-        versionCode = 27
-        versionName = "3.0.3"
+        targetSdk = 35
+        versionCode = 28
+        versionName = "3.1.0"
     }
 
     androidResources {
@@ -53,4 +53,5 @@ android {
 
 dependencies {
     // 纯原生 Android Framework + Kotlin 标准库，零臃肿第三方依赖
+    testImplementation("junit:junit:4.13.2")
 }

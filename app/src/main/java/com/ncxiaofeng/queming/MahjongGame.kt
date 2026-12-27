@@ -40,16 +40,16 @@ object MjRules {
         return list
     }
 
-    fun sortHand(hand: MutableList<MjTile>, laiziCode: String?): MutableList<MjTile> {
-        hand.sortWith(Comparator { a, b ->
-            if (laiziCode != null) {
-                if (a.code == laiziCode && b.code != laiziCode) return@Comparator -1
-                if (b.code == laiziCode && a.code != laiziCode) return@Comparator 1
-            }
-            val sa = SUIT_ORDER[a.suit] ?: 9
-            val sb = SUIT_ORDER[b.suit] ?: 9
-            if (sa != sb) sa - sb else a.v - b.v
-        })
+    fun sortHand(hand: MutableList<MjTile>, laiziCode: String?, queSuit: String? = null): MutableList<MjTile> {
+        // 癞子最左 < 非定缺常规花色（万→条→筒→字，点数升序） < 定缺花色最右（点数升序）
+        fun group(t: MjTile): Int = when {
+            laiziCode != null && t.code == laiziCode -> 0
+            queSuit != null && t.suit == queSuit -> 2
+            else -> 1
+        }
+        hand.sortWith(compareBy<MjTile> { group(it) }
+            .thenBy { SUIT_ORDER[it.suit] ?: 9 }
+            .thenBy { it.v })
         return hand
     }
 
@@ -311,6 +311,19 @@ class MahjongTableView(
     private var lastBuiltWidth = -1
     private var pendingDealAnim = false
     private var bubbleHideRunnable: Runnable? = null
+    private var lastSyncId = 0L
+    private var syncSeq = 0
+
+    /** 内层内容容器：根节点绿绒背景全出血，仅此容器避让横屏挖孔安全区。 */
+    private val innerContainer = FrameLayout(context).apply {
+        clipChildren = false
+        clipToPadding = false
+    }
+
+    fun setSafeAreaInsets(left: Int, right: Int) {
+        setPadding(0, 0, 0, 0)
+        innerContainer.setPadding(left.coerceAtLeast(0), 0, right.coerceAtLeast(0), 0)
+    }
 
     private fun compactBtn(label: String, style: String, spSize: Float, onClick: () -> Unit): TextView =
         context.makeStyledButton(label, style, spSize, onClick).apply {
@@ -360,9 +373,11 @@ class MahjongTableView(
     }
 
     init {
+        setPadding(0, 0, 0, 0)
         background = context.gradBg(0xFF155D47.toInt(), 0xFF0A382A.toInt(), 0, 0x44D4AF37, 0)
         clipChildren = false
         clipToPadding = false
+        addView(innerContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // 1. Top-Left Controls: Home | Mute | Mode | Laizi
         val topLeftBar = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -391,7 +406,7 @@ class MahjongTableView(
         topLeftBar.addView(btnMute, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
         topLeftBar.addView(tvMode, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(5) })
         topLeftBar.addView(tvLaizi, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
-        addView(topLeftBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+        innerContainer.addView(topLeftBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
             leftMargin = context.dp(8); topMargin = context.dp(6)
         })
 
@@ -401,7 +416,7 @@ class MahjongTableView(
         val btnRestart = compactBtn("重开", "dark", 10.5f) { startGame(mode) }
         topRightBar.addView(btnChat)
         topRightBar.addView(btnRestart, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
-        addView(topRightBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
+        innerContainer.addView(topRightBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
             rightMargin = context.dp(8); topMargin = context.dp(6)
         })
 
@@ -410,7 +425,7 @@ class MahjongTableView(
         topTileWall.apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         topSeatRow.addView(topTileWall)
         topSeatRow.addView(makeOppCard(2, tvTopMeta, tvTopQue), LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(10) })
-        addView(topSeatRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+        innerContainer.addView(topSeatRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = context.dp(5)
         })
 
@@ -419,7 +434,7 @@ class MahjongTableView(
         leftTileWall.apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         leftSeatRow.addView(makeOppCard(5, tvLeftMeta, tvLeftQue))
         leftSeatRow.addView(leftTileWall, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(6) })
-        addView(leftSeatRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+        innerContainer.addView(leftSeatRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.START or Gravity.CENTER_VERTICAL).apply {
             leftMargin = context.dp(8); bottomMargin = context.dp(18)
         })
 
@@ -428,7 +443,7 @@ class MahjongTableView(
         rightTileWall.apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         rightSeatRow.addView(rightTileWall, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = context.dp(6) })
         rightSeatRow.addView(makeOppCard(1, tvRightMeta, tvRightQue))
-        addView(rightSeatRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL).apply {
+        innerContainer.addView(rightSeatRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL).apply {
             rightMargin = context.dp(8); bottomMargin = context.dp(18)
         })
 
@@ -481,7 +496,7 @@ class MahjongTableView(
         riverBot.apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; minimumHeight = context.dp(34) }
         centerArea.addView(riverBot)
 
-        addView(centerArea, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+        innerContainer.addView(centerArea, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
             bottomMargin = context.dp(26)
         })
 
@@ -513,7 +528,7 @@ class MahjongTableView(
             visibility = View.GONE
         }
         selfWrap.addView(tvMyQue, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END))
-        addView(selfWrap, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
+        innerContainer.addView(selfWrap, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply {
             leftMargin = context.dp(8); bottomMargin = context.dp(6)
         })
 
@@ -529,7 +544,7 @@ class MahjongTableView(
         handRow.apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM; clipChildren = false }
         bottomHandContainer.addView(meldBox)
         bottomHandContainer.addView(handRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(6) })
-        addView(bottomHandContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        innerContainer.addView(bottomHandContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
 
         // 9. Floating Status Pill + Dingque Bar + Action Bar (float cleanly above hand!)
         val floatCenterStack = LinearLayout(context).apply {
@@ -574,7 +589,7 @@ class MahjongTableView(
         floatCenterStack.addView(swapBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(4) })
         floatCenterStack.addView(dingqueBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(4) })
         floatCenterStack.addView(actionBar)
-        addView(floatCenterStack, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+        innerContainer.addView(floatCenterStack, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
             bottomMargin = context.dp(74)
         })
 
@@ -585,7 +600,7 @@ class MahjongTableView(
             elevation = context.dp(12).toFloat()
             visibility = View.GONE
         }
-        addView(spotlightBox, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
+        innerContainer.addView(spotlightBox, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER).apply {
             bottomMargin = context.dp(26)
         })
 
@@ -597,10 +612,10 @@ class MahjongTableView(
             elevation = context.dp(13).toFloat()
             visibility = View.GONE
         }
-        addView(tvChatBubble, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+        innerContainer.addView(tvChatBubble, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             topMargin = context.dp(44)
         })
-        addView(burstFx, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        innerContainer.addView(burstFx, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -690,6 +705,29 @@ class MahjongTableView(
         stopTimers()
         mode = modeId
         btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
+        tvMode.text = GAME_CATALOG.find { it.id == modeId }?.title ?: "麻将"
+        tvLaizi.visibility = if (modeId == "mj-hongzhong") View.VISIBLE else View.GONE
+        if (isMultiplayer() && !isHost()) {
+            // 客户端绝不本地随机洗牌，避免覆盖房主权威发牌；清空旧牌桌并请求房主补发快照
+            wall.clear()
+            for (i in 0..3) { hands[i].clear(); melds[i].clear(); seatDiscards[i].clear(); que[i] = null }
+            lastDiscardSeat = -1
+            winners.clear(); selectedId = null; pendingTile = null; pendingSeat = -1
+            swapSelectedIds.clear(); pendingChiOptions = emptyList()
+            laiziCode = if (modeId == "mj-hongzhong") "zi_5" else null
+            phase = "waiting_sync"
+            turn = 0
+            pendingDealAnim = false
+            lastSyncId = 0
+            swapBar.visibility = View.GONE
+            dingqueBar.visibility = View.GONE
+            tvTingBar.visibility = View.GONE
+            tvTurnStatus.text = "📡 等待房主发牌同步..."
+            renderAll()
+            onSendGameAction(JSONObject().apply { put("action", "mj_sync_req") })
+            return
+        }
+        syncSeq = 0
         wall = MjRules.createWall(modeId)
         for (i in 0..3) { hands[i].clear(); melds[i].clear(); seatDiscards[i].clear(); que[i] = null }
         lastDiscardSeat = -1
@@ -699,7 +737,7 @@ class MahjongTableView(
 
         for (s in 0..3) {
             repeat(13) { hands[s].add(wall.removeAt(wall.lastIndex)) }
-            MjRules.sortHand(hands[s], laiziCode)
+            MjRules.sortHand(hands[s], laiziCode, que[s])
         }
         hands[0].add(wall.removeAt(wall.lastIndex))
         turn = 0
@@ -754,18 +792,18 @@ class MahjongTableView(
         // Clockwise exchange: 0 receives from 3, 1 from 0, 2 from 1, 3 from 2
         for (s in 0..3) {
             hands[s].addAll(bundles[(s + 3) % 4])
-            MjRules.sortHand(hands[s], laiziCode)
+            if (s > 0) {
+                val counts = mapOf(
+                    "wan" to hands[s].count { it.suit == "wan" },
+                    "tiao" to hands[s].count { it.suit == "tiao" },
+                    "tong" to hands[s].count { it.suit == "tong" }
+                )
+                que[s] = counts.minByOrNull { it.value }!!.key
+            }
+            MjRules.sortHand(hands[s], laiziCode, que[s])
         }
         swapSelectedIds.clear()
         swapBar.visibility = View.GONE
-        for (s in 1..3) {
-            val counts = mapOf(
-                "wan" to hands[s].count { it.suit == "wan" },
-                "tiao" to hands[s].count { it.suit == "tiao" },
-                "tong" to hands[s].count { it.suit == "tong" }
-            )
-            que[s] = counts.minByOrNull { it.value }!!.key
-        }
         phase = "dingque"
         dingqueBar.visibility = View.VISIBLE
         SoundFx.tile()
@@ -778,6 +816,7 @@ class MahjongTableView(
     private fun chooseQue(suit: String) {
         if (phase != "dingque") return
         que[0] = suit; dingqueBar.visibility = View.GONE; phase = "player_discard"
+        MjRules.sortHand(hands[0], laiziCode, que[0])
         SoundFx.tile()
         val name = mapOf("wan" to "万", "tiao" to "条", "tong" to "筒")[suit]
         tvTurnStatus.text = "已定缺「$name」· 请优先打出缺门牌"
@@ -814,7 +853,7 @@ class MahjongTableView(
             return
         }
         hands[0].removeAt(idx)
-        MjRules.sortHand(hands[0], laiziCode)
+        MjRules.sortHand(hands[0], laiziCode, que[0])
         selectedId = null
         tvTingBar.visibility = View.GONE
         if (isMultiplayer()) {
@@ -870,6 +909,7 @@ class MahjongTableView(
                 if (x.code == t.code) { grp.add(x); it.remove(); rem++ }
             }
             melds[0].add(MjMeld(act, grp))
+            MjRules.sortHand(hands[0], laiziCode, que[0])
             SoundFx.tile()
             if (act == "kong") VoiceEngine.speakTts("杠！", 0) else VoiceEngine.playPong(0)
             onToast(if (act == "kong") "明杠！补摸一张" else "碰！请出牌")
@@ -884,6 +924,7 @@ class MahjongTableView(
             hands[0].removeAll { it.id == a.id || it.id == b.id }
             val grp = listOf(a, b, t).sortedBy { it.v }
             melds[0].add(MjMeld("chi", grp))
+            MjRules.sortHand(hands[0], laiziCode, que[0])
             SoundFx.tile()
             VoiceEngine.speakTts("吃！", 0)
             onToast("吃牌成功！请出牌")
@@ -904,6 +945,7 @@ class MahjongTableView(
         VoiceEngine.speakTts("暗杠！", 0)
         onToast("暗杠！补摸一张")
         if (wall.isNotEmpty()) hands[0].add(wall.removeAt(wall.lastIndex))
+        MjRules.sortHand(hands[0], laiziCode, que[0])
         selectedId = null
         renderAll()
     }
@@ -920,6 +962,7 @@ class MahjongTableView(
         VoiceEngine.speakTts("补杠！", 0)
         onToast("巴杠成功！补摸一张")
         if (wall.isNotEmpty()) hands[0].add(wall.removeAt(wall.lastIndex))
+        MjRules.sortHand(hands[0], laiziCode, que[0])
         selectedId = null
         renderAll()
     }
@@ -965,7 +1008,7 @@ class MahjongTableView(
         var pickIdx = hands[seat].indexOfFirst { que[seat] != null && it.suit == que[seat] }
         if (pickIdx < 0) pickIdx = hands[seat].indexOfLast { it.code != laiziCode }.let { if (it < 0) 0 else it }
         val tile = hands[seat].removeAt(pickIdx)
-        MjRules.sortHand(hands[seat], laiziCode)
+        MjRules.sortHand(hands[seat], laiziCode, que[seat])
         onDiscard(seat, tile)
     }
 
@@ -1007,15 +1050,14 @@ class MahjongTableView(
         }
     }
 
-    private var lastSyncId = 0L
-
     fun broadcastDealSnapshot() {
         if (!isMultiplayer() || !isHost()) return
         fun enc(list: List<MjTile>) = JSONArray().apply {
             list.forEach { t -> put(JSONObject().apply { put("id", t.id); put("s", t.suit); put("v", t.v); put("c", t.code) }) }
         }
+        val seq = ++syncSeq
         onSendGameAction(JSONObject().apply {
-            put("action", "mj_sync"); put("syncId", System.currentTimeMillis()); put("mode", mode); put("phase", phase); put("turn", turn)
+            put("action", "mj_sync"); put("seq", seq); put("syncId", seq.toLong()); put("reset", seq == 1); put("mode", mode); put("phase", phase); put("turn", turn)
             put("wall", enc(wall))
             for (s in 0..3) put("h$s", enc(hands[s]))
         })
@@ -1023,10 +1065,14 @@ class MahjongTableView(
 
     fun onRemoteGameAction(obj: JSONObject) {
         when (obj.optString("action")) {
+            "mj_sync_req" -> {
+                if (isHost()) broadcastDealSnapshot()
+            }
             "mj_sync" -> {
                 if (isHost()) return
-                val sid = obj.optLong("syncId", 0L)
-                if (sid > 0L && sid == lastSyncId) return
+                val sid = obj.optLong("seq", obj.optLong("syncId", 0L))
+                val isReset = obj.optBoolean("reset", false)
+                if (sid <= 0L || (!isReset && sid <= lastSyncId)) return
                 lastSyncId = sid
                 fun dec(arr: JSONArray?): MutableList<MjTile> {
                     val out = mutableListOf<MjTile>()
@@ -1038,11 +1084,29 @@ class MahjongTableView(
                 }
                 stopTimers()
                 mode = obj.optString("mode", mode)
+                phase = obj.optString("phase", "player_discard")
+                turn = obj.optInt("turn", 0)
+                laiziCode = if (mode == "mj-hongzhong") "zi_5" else null
                 wall = dec(obj.optJSONArray("wall"))
                 hands[0] = dec(obj.optJSONArray("h1"))
                 hands[1] = dec(obj.optJSONArray("h2"))
                 hands[2] = dec(obj.optJSONArray("h3"))
                 hands[3] = dec(obj.optJSONArray("h0"))
+                pendingDealAnim = false
+                pendingTile = null
+                pendingSeat = -1
+                pendingCanHu = false
+                pendingCanPong = false
+                pendingCanKong = false
+                pendingChiOptions = emptyList()
+                swapBar.visibility = if (phase == "swap3") View.VISIBLE else View.GONE
+                dingqueBar.visibility = if (phase == "dingque") View.VISIBLE else View.GONE
+                tvTurnStatus.text = when (phase) {
+                    "swap3" -> "四川血战 · 换三张（可点手牌调整3张同花色）"
+                    "dingque" -> "换三张完成 · 请选择本局定缺花色"
+                    "over" -> "本局已结束"
+                    else -> if (turn == 0) "轮到你出牌" else "等待其他玩家出牌"
+                }
                 onToast("📡 已与房主同步麻将牌桌")
                 renderAll()
             }
@@ -1262,5 +1326,79 @@ class MahjongTableView(
             val bDis = compactBtn("打出选中牌", "jade", 11.5f) { selectedId?.let { discardPlayerTile(it) } }.apply { setEnabledStyled(selectedId != null) }
             actionBar.addView(bDis)
         }
+    }
+
+    /** 仅导出单机、未结束的麻将快照；联机局或已结束局返回 null。 */
+    fun exportCheckpoint(): MahjongCheckpoint? {
+        if (isMultiplayer() || phase == "idle" || phase == "over") return null
+        return MahjongCheckpoint(
+            schemaVersion = CURRENT_SCHEMA_VERSION,
+            mode = mode,
+            savedAtMs = System.currentTimeMillis(),
+            wall = wall.toList(),
+            hands = hands.map { it.toList() },
+            melds = melds.map { seat -> seat.map { it.copy(tiles = it.tiles.toList()) } },
+            discards = seatDiscards.map { it.toList() },
+            que = que.toList(),
+            phase = phase,
+            turn = turn,
+            laiziCode = laiziCode,
+            winners = winners.toList(),
+            lastDiscardSeat = lastDiscardSeat,
+            swapSelectedIds = swapSelectedIds.toList(),
+            pendingTile = pendingTile,
+            pendingSeat = pendingSeat,
+            pendingCanHu = pendingCanHu,
+            pendingCanPong = pendingCanPong,
+            pendingCanKong = pendingCanKong,
+            pendingChiOptions = pendingChiOptions.map { it.first to it.second }
+        )
+    }
+
+    /** 恢复断点并完整刷新四家牌面、副露、牌河与当前回合调度。 */
+    fun restoreCheckpoint(cp: GameCheckpoint): Boolean {
+        if (cp !is MahjongCheckpoint || isMultiplayer() || cp.mode != mode) return false
+        if (cp.hands.size != 4 || cp.melds.size != 4 || cp.discards.size != 4 || cp.que.size != 4 ||
+            cp.turn !in 0..3 || cp.phase !in setOf("swap3", "dingque", "player_discard", "player_claim", "ai_turn")) {
+            return false
+        }
+        stopTimers()
+        wall = cp.wall.toMutableList()
+        for (i in 0..3) {
+            hands[i] = cp.hands[i].toMutableList()
+            melds[i] = cp.melds[i].map { it.copy(tiles = it.tiles.toList()) }.toMutableList()
+            seatDiscards[i] = cp.discards[i].toMutableList()
+            que[i] = cp.que[i]
+        }
+        winners.clear(); winners.addAll(cp.winners)
+        lastDiscardSeat = cp.lastDiscardSeat
+        phase = cp.phase
+        turn = cp.turn
+        laiziCode = cp.laiziCode
+        swapSelectedIds.clear(); swapSelectedIds.addAll(cp.swapSelectedIds)
+        pendingTile = cp.pendingTile
+        pendingSeat = cp.pendingSeat
+        pendingCanHu = cp.pendingCanHu
+        pendingCanPong = cp.pendingCanPong
+        pendingCanKong = cp.pendingCanKong
+        pendingChiOptions = cp.pendingChiOptions.map { it.first to it.second }
+        selectedId = null
+        pendingDealAnim = false
+        btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
+        tvMode.text = GAME_CATALOG.find { it.id == mode }?.title ?: "麻将"
+        tvLaizi.visibility = if (laiziCode != null) View.VISIBLE else View.GONE
+        swapBar.visibility = if (phase == "swap3") View.VISIBLE else View.GONE
+        dingqueBar.visibility = if (phase == "dingque") View.VISIBLE else View.GONE
+        tvTingBar.visibility = View.GONE
+        tvTurnStatus.text = when (phase) {
+            "swap3" -> "四川血战 · 换三张（可点手牌调整3张同花色）"
+            "dingque" -> "换三张完成 · 请选择本局定缺花色"
+            "player_claim" -> "对手打出牌 · 请选择吃 / 碰 / 杠 / 胡或过"
+            "ai_turn" -> "等待对手出牌..."
+            else -> "轮到你出牌"
+        }
+        renderAll()
+        if (phase == "ai_turn") handler.postDelayed({ aiTurn(turn) }, 560)
+        return true
     }
 }

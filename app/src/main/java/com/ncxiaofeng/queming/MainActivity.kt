@@ -10,6 +10,7 @@ import android.content.pm.ActivityInfo
 import android.widget.FrameLayout
 import android.graphics.Color
 import android.graphics.Typeface
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.util.TypedValue
@@ -17,6 +18,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -28,12 +31,23 @@ import java.util.Date
 import java.util.Locale
 
 class MainActivity : Activity() {
+    companion object {
+        private const val CHECKPOINT_PREFS = "queming_checkpoint"
+        private const val CHECKPOINT_KEY = "checkpoint_json"
+    }
+
     private val prefs by lazy { getSharedPreferences("queming_prefs", Context.MODE_PRIVATE) }
+    private val checkpointPrefs by lazy { getSharedPreferences(CHECKPOINT_PREFS, Context.MODE_PRIVATE) }
     private var coins: Int = 10000
     private var nickname: String = "雅客"
     private var currentMode: String? = null
     private var currentCat: String = "all"
     private var activeToast: Toast? = null
+    private var topHeaderBasePadTop = 0
+    private var contentBasePadLeft = 0
+    private var contentBasePadTop = 0
+    private var contentBasePadRight = 0
+    private var contentBasePadBottom = 0
 
     private lateinit var netManager: NetManager
     private lateinit var rootLayout: LinearLayout
@@ -66,6 +80,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
+        configureEdgeToEdgeWindow()
 
         VoiceEngine.init(this)
         coins = prefs.getInt("coins", 10000)
@@ -107,6 +122,7 @@ class MainActivity : Activity() {
         }
 
         topHeader = buildTopHeader()
+        topHeaderBasePadTop = topHeader.paddingTop
         rootLayout.addView(topHeader)
 
         contentScroll = ScrollView(this).apply {
@@ -117,6 +133,10 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(18))
         }
+        contentBasePadLeft = contentContainer.paddingLeft
+        contentBasePadTop = contentContainer.paddingTop
+        contentBasePadRight = contentContainer.paddingRight
+        contentBasePadBottom = contentContainer.paddingBottom
         contentScroll.addView(contentContainer)
         rootLayout.addView(contentScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
@@ -124,6 +144,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         rootLayout.addView(gameHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        rootLayout.setOnApplyWindowInsetsListener { _, insets -> applySafeAreaInsets(insets) }
 
         lobbyView = buildLobbyView()
         cardTable = CardTableView(
@@ -161,6 +182,95 @@ class MainActivity : Activity() {
 
         setContentView(rootLayout)
         showLobby()
+        checkPendingCheckpoint()
+    }
+
+    /** Android 15 强制 Edge-to-Edge：横屏牌桌铺满刘海挖孔，仅由内部内容安全区避让。 */
+    @Suppress("DEPRECATION")
+    private fun configureEdgeToEdgeWindow() {
+        try {
+            window.attributes = window.attributes.apply {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= 28) {
+                    layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            if (Build.VERSION.SDK_INT in 24..34) {
+                window.statusBarColor = Color.TRANSPARENT
+                window.navigationBarColor = Color.TRANSPARENT
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false)
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility =
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            }
+        } catch (_: Throwable) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySafeAreaInsets(insets: WindowInsets): WindowInsets {
+        val top: Int
+        val bottom: Int
+        val left: Int
+        val right: Int
+        val cutLeft: Int
+        val cutRight: Int
+        val cutTop: Int
+        if (Build.VERSION.SDK_INT >= 30) {
+            val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+            top = bars.top
+            bottom = bars.bottom
+            left = bars.left
+            right = bars.right
+            cutLeft = cutout.left
+            cutRight = cutout.right
+            cutTop = cutout.top
+        } else {
+            top = insets.systemWindowInsetTop
+            bottom = insets.systemWindowInsetBottom
+            left = insets.systemWindowInsetLeft
+            right = insets.systemWindowInsetRight
+            val cutout = if (Build.VERSION.SDK_INT >= 28) insets.displayCutout else null
+            cutLeft = cutout?.safeInsetLeft ?: 0
+            cutRight = cutout?.safeInsetRight ?: 0
+            cutTop = cutout?.safeInsetTop ?: 0
+        }
+        if (currentMode == null) {
+            // 竖屏大厅：顶栏避让状态栏/刘海，内容区避让底部手势条与左右安全区
+            topHeader.setPadding(
+                topHeader.paddingLeft, topHeaderBasePadTop + maxOf(top, cutTop), topHeader.paddingRight, topHeader.paddingBottom
+            )
+            contentContainer.setPadding(
+                contentBasePadLeft + maxOf(left, cutLeft),
+                contentBasePadTop,
+                contentBasePadRight + maxOf(right, cutRight),
+                contentBasePadBottom + bottom
+            )
+            gameHost.setPadding(0, 0, 0, 0)
+        } else {
+            // 横屏沉浸牌桌：牌桌背景全出血铺满物理屏与挖孔区，仅内部内容安全避让
+            val safeLeft = maxOf(cutLeft, if (left > 0 && cutLeft > 0) left else cutLeft)
+            val safeRight = maxOf(cutRight, if (right > 0 && cutRight > 0) right else cutRight)
+            gameHost.setPadding(0, 0, 0, 0)
+            cardTable.setSafeAreaInsets(safeLeft, safeRight)
+            mjTable.setSafeAreaInsets(safeLeft, safeRight)
+            zjhTable.setSafeAreaInsets(safeLeft, safeRight)
+            topHeader.setPadding(
+                topHeader.paddingLeft, topHeaderBasePadTop, topHeader.paddingRight, topHeader.paddingBottom
+            )
+        }
+        return if (Build.VERSION.SDK_INT >= 30) WindowInsets.CONSUMED else insets.consumeSystemWindowInsets()
     }
 
     private fun showMsg(msg: String) {
@@ -452,7 +562,9 @@ class MainActivity : Activity() {
                     decor.systemUiVisibility = if (enable) {
                         View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                     } else {
-                        View.SYSTEM_UI_FLAG_VISIBLE
+                        // 保持 Edge-to-Edge 布局标志，由 rootLayout 的 insets 监听统一分配安全区
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                     }
                 }
             } catch (_: Throwable) {}
@@ -487,6 +599,7 @@ class MainActivity : Activity() {
         contentContainer.removeAllViews()
         contentContainer.addView(lobbyView)
         contentScroll.scrollTo(0, 0)
+        rootLayout.requestApplyInsets()
     }
 
     private fun checkBankruptcyRelief() {
@@ -505,6 +618,8 @@ class MainActivity : Activity() {
     }
 
     private fun startTableFor(modeId: String) {
+        // 主动开局 / 重开新局时清除旧断点
+        clearCheckpoint()
         when {
             modeId.startsWith("ddz-") || modeId == "pdk-classic" -> cardTable.startGame(modeId)
             modeId.startsWith("mj-") -> mjTable.startGame(modeId)
@@ -538,9 +653,11 @@ class MainActivity : Activity() {
             gameHost.addView(targetView, fullLp)
         }
         startTableFor(modeId)
+        rootLayout.requestApplyInsets()
     }
 
     private fun handleGameOver(won: Boolean, desc: String, delta: Int) {
+        clearCheckpoint()
         if (currentMode == "zjh-classic") {
             StatsStore.recordGame(this, "zjh-classic", won, 1, false, false, 0)
         }
@@ -563,6 +680,9 @@ class MainActivity : Activity() {
                     checkBankruptcyRelief()
                     cardTable.stopTimers()
                     mjTable.stopTimers()
+                    if (netManager.isOnline && netManager.isHost) {
+                        netManager.broadcastStartGame(nickname, mode)
+                    }
                     startTableFor(mode)
                 } else {
                     launchGame(mode)
@@ -904,6 +1024,66 @@ class MainActivity : Activity() {
 
     override fun onBackPressed() {
         if (currentMode != null) showLobby() else super.onBackPressed()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveCheckpoint()
+    }
+
+    /** 仅针对单机且未结束的牌局写入带版本号的轻量 JSON 断点。 */
+    private fun saveCheckpoint() {
+        val mode = currentMode ?: return
+        if (netManager.isOnline) return
+        val cp = when {
+            mode.startsWith("ddz-") || mode == "pdk-classic" -> cardTable.exportCheckpoint()
+            mode.startsWith("mj-") -> mjTable.exportCheckpoint()
+            mode == "zjh-classic" -> zjhTable.exportCheckpoint()
+            else -> null
+        } ?: return
+        try {
+            checkpointPrefs.edit().putString(CHECKPOINT_KEY, SessionCheckpointCodec.encode(cp)).apply()
+        } catch (_: Throwable) {}
+    }
+
+    private fun clearCheckpoint() {
+        checkpointPrefs.edit().remove(CHECKPOINT_KEY).apply()
+    }
+
+    /** 进入大厅时检测有效断点存档，提示继续或放弃。 */
+    private fun checkPendingCheckpoint() {
+        val raw = checkpointPrefs.getString(CHECKPOINT_KEY, null) ?: return
+        val cp = SessionCheckpointCodec.decode(raw)
+        if (cp == null) {
+            clearCheckpoint()
+            return
+        }
+        val modeTitle = GAME_CATALOG.find { it.id == cp.mode }?.title ?: run {
+            clearCheckpoint()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("发现未完成的牌局（$modeTitle），是否继续？")
+            .setMessage("上次离桌时已保存断点，继续牌局将恢复牌面与当前回合。")
+            .setPositiveButton("继续牌局") { _, _ ->
+                launchGame(cp.mode)
+                val restored = when {
+                    cp is CardCheckpoint -> cardTable.restoreCheckpoint(cp)
+                    cp is MahjongCheckpoint -> mjTable.restoreCheckpoint(cp)
+                    cp is ZjhCheckpoint -> zjhTable.restoreCheckpoint(cp)
+                    else -> false
+                }
+                if (!restored) {
+                    clearCheckpoint()
+                    showMsg("断点恢复失败，已开启新局")
+                }
+            }
+            .setNegativeButton("放弃并清空") { _, _ ->
+                clearCheckpoint()
+                showMsg("已清空断点存档")
+            }
+            .setCancelable(false)
+            .show()
     }
 
     override fun onDestroy() {

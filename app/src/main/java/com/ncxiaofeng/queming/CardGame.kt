@@ -21,6 +21,23 @@ import org.json.JSONObject
 data class PlayingCard(val id: Int, val rank: Int, val suit: String, val isRed: Boolean)
 data class CardCombo(val type: String, val main: Double, val len: Int, val label: String)
 
+/**
+ * 起点状态锁定滑选：ACTION_DOWN 时起点牌未选中，则覆盖区间统一变为选中；
+ * 起点牌已选中，则覆盖区间统一变为取消选中。区间外的选中状态保持不变。
+ */
+fun applySlideSelection(
+    currentSelected: Set<Int>,
+    rangeIds: List<Int>,
+    anchorId: Int
+): Set<Int> {
+    val select = anchorId !in currentSelected
+    val result = currentSelected.toMutableSet()
+    for (id in rangeIds) {
+        if (select) result.add(id) else result.remove(id)
+    }
+    return result
+}
+
 object CardRules {
     val SUITS = listOf("♠", "♥", "♣", "♦")
 
@@ -432,7 +449,7 @@ object CardRules {
  */
 class SingleRowHandView(
     context: Context,
-    private val onToggleRange: (List<Int>) -> Unit
+    private val onToggleRange: (List<Int>, Int) -> Unit
 ) : FrameLayout(context) {
     private var cards: List<PlayingCard> = emptyList()
     private var selectedIds: Set<Int> = emptySet()
@@ -444,6 +461,7 @@ class SingleRowHandView(
 
     private var dragStartIdx = -1
     private var dragCurIdx = -1
+    private var dragSelectTarget = false
     private var lastBuiltWidth = -1
     private var pendingDealAnim = false
     private var pendingDropIds: Set<Int> = emptySet()
@@ -578,13 +596,9 @@ class SingleRowHandView(
         cardViews.forEachIndexed { idx, v ->
             val inDrag = dragStartIdx >= 0 && idx in lo..hi
             val isSel = cards.getOrNull(idx)?.id in selectedIds
+            val effectiveSel = if (inDrag) dragSelectTarget else isSel
             v.alpha = if (inDrag) 0.80f else 1f
-            v.translationY = when {
-                inDrag && isSel -> -context.dp(8).toFloat()
-                inDrag -> -context.dp(8).toFloat()
-                isSel -> -context.dp(14).toFloat()
-                else -> 0f
-            }
+            v.translationY = if (effectiveSel) -context.dp(14).toFloat() else 0f
         }
     }
 
@@ -597,6 +611,7 @@ class SingleRowHandView(
                     parent?.requestDisallowInterceptTouchEvent(true)
                     dragStartIdx = idx
                     dragCurIdx = idx
+                    dragSelectTarget = cards[idx].id !in selectedIds
                     updateDragHighlight()
                     return true
                 }
@@ -617,12 +632,13 @@ class SingleRowHandView(
                     val lo = minOf(dragStartIdx, dragCurIdx)
                     val hi = maxOf(dragStartIdx, dragCurIdx)
                     val ids = (lo..hi).map { cards[it].id }
+                    val anchorId = cards[dragStartIdx].id
                     dragStartIdx = -1
                     dragCurIdx = -1
                     updateDragHighlight()
                     if (event.actionMasked == MotionEvent.ACTION_UP) {
                         SoundFx.card()
-                        onToggleRange(ids)
+                        onToggleRange(ids, anchorId)
                     }
                     return true
                 }
@@ -651,11 +667,21 @@ class CardTableView(
     private val hands = Array(3) { mutableListOf<PlayingCard>() }
     private var dipai = listOf<PlayingCard>()
     private val selectedIds = mutableSetOf<Int>()
-    private var landlord = -1
-    private var turn = 0
-    private var phase = "idle"
+    /** 标准三人叫分/加倍权威状态机；单机与联机房主唯一推进，客户端由权威快照重建。 */
+    private val flow = DdzBiddingFlow()
+    private var landlord: Int
+        get() = flow.landlord
+        set(value) { flow.landlord = value }
+    private var turn: Int
+        get() = flow.turn
+        set(value) { flow.turn = value }
+    private var phase: String
+        get() = flow.phase
+        set(value) { flow.phase = value }
     private var baseScore = 100
-    private var multiplier = 1
+    private var multiplier: Int
+        get() = flow.multiplier
+        set(value) { flow.multiplier = value }
     private var laiziRank: Int? = null
     private var lastCombo: CardCombo? = null
     private var lastPlayer = -1
@@ -703,6 +729,32 @@ class CardTableView(
     private val playCounts = IntArray(3)
     private var myBombsPlayed = 0
     private var lastSyncId = 0L
+    private var lastBidScore = 0
+    private var syncSeq = 0
+    private var finishedSyncSeq = -1L
+    private var safeLeft = 0
+    private var safeRight = 0
+    private val feltBasePadH: Int = context.dp(10)
+    private val footerBasePadH: Int = context.dp(12)
+    private val felt = LinearLayout(context)
+    private val footerBar = LinearLayout(context)
+
+    /** 横屏挖孔安全区：根节点与绿绒背景保持 0 padding 全出血，仅内部内容与底栏文字避让。 */
+    fun setSafeAreaInsets(left: Int, right: Int) {
+        safeLeft = left.coerceAtLeast(0)
+        safeRight = right.coerceAtLeast(0)
+        setPadding(0, 0, 0, 0)
+        felt.setPadding(feltBasePadH + safeLeft, context.dp(6), feltBasePadH + safeRight, 0)
+        footerBar.setPadding(footerBasePadH + safeLeft, context.dp(4), footerBasePadH + safeRight, context.dp(4))
+        (footerBar.layoutParams as? LinearLayout.LayoutParams)?.apply {
+            leftMargin = -felt.paddingLeft
+            rightMargin = -felt.paddingRight
+        }
+        val leftBubbleLp = tvLeftBubble.layoutParams as? FrameLayout.LayoutParams
+        leftBubbleLp?.leftMargin = context.dp(14) + safeLeft
+        val rightBubbleLp = tvRightBubble.layoutParams as? FrameLayout.LayoutParams
+        rightBubbleLp?.rightMargin = context.dp(14) + safeRight
+    }
 
     init {
         setPadding(0, 0, 0, 0)
@@ -710,9 +762,9 @@ class CardTableView(
         clipChildren = false
         clipToPadding = false
 
-        val felt = LinearLayout(context).apply {
+        felt.apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(10), context.dp(6), context.dp(10), 0)
+            setPadding(feltBasePadH, context.dp(6), feltBasePadH, 0)
             clipChildren = false
             clipToPadding = false
         }
@@ -869,20 +921,21 @@ class CardTableView(
         felt.addView(actionBar)
 
         // 4. Lush Single-Row Slide-to-Select Hand Fan (102dp tall!)
-        handFan = SingleRowHandView(context) { toggledIds ->
-            if (phase != "playing") return@SingleRowHandView
+        handFan = SingleRowHandView(context) { rangeIds, anchorId ->
+            // 点任意手牌即可随时取消本机托管（含叫分/加倍/出牌阶段）
             if (autoPlay) toggleAutoPlay(false)
-            for (id in toggledIds) {
-                if (id in selectedIds) selectedIds.remove(id) else selectedIds.add(id)
-            }
+            if (phase != "playing") return@SingleRowHandView
+            val next = applySlideSelection(selectedIds, rangeIds, anchorId)
+            selectedIds.clear()
+            selectedIds.addAll(next)
             refreshSelectionUI()
         }
         felt.addView(handFan, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, context.dp(102)))
 
         // 5. Commercial Full-Width Dark-Gold Footer Bar (like reference screenshot!)
-        val footerBar = LinearLayout(context).apply {
+        footerBar.apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(4))
+            setPadding(footerBasePadH, context.dp(4), footerBasePadH, context.dp(4))
             background = context.roundBg(0xCC061913.toInt(), 0, 0x55D4AF37, 1)
         }
         footerBar.addView(playerAvatar, LinearLayout.LayoutParams(context.dp(24), context.dp(24)))
@@ -994,14 +1047,16 @@ class CardTableView(
             tvClock.setTextColor(if (clockLeft <= 5) 0xFFFCA5A5.toInt() else 0xFFFEF08A.toInt())
             if (clockLeft <= 0) {
                 stopTurnClock()
+                val onlineClient = isOnline() && !isHost()
                 when {
-                    phase == "bidding" && !isDealing -> bid(0)
-                    phase == "doubling" -> chooseDouble(1)
+                    phase == "bidding" && turn == 0 && !isDealing -> if (onlineClient) requestBid(0) else bid(0)
+                    phase == "doubling" && turn == 0 -> if (onlineClient) requestDouble(1) else chooseDouble(1)
                     phase == "playing" && turn == 0 && !isDealing -> {
                         val prev = if (lastPlayer == 0) null else lastCombo
                         val move = if (prev == null) CardRules.findSmartMove(hands[0], null, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size)) else null
                         selectedIds.clear()
-                        executePlay(0, move ?: emptyList())
+                        if (onlineClient) requestPlay(move ?: emptyList())
+                        else executePlay(0, move ?: emptyList())
                     }
                 }
                 return
@@ -1018,24 +1073,24 @@ class CardTableView(
         if (hands[0].isNotEmpty()) renderAll()
     }
 
-    private fun seatName(i: Int): String {
-        val peers = getPeerNames()
-        return when (i) {
-            0 -> getNickname()
-            1 -> peers.getOrNull(0) ?: "竹林散人"
-            else -> peers.getOrNull(1) ?: "青衣居士"
-        }
-    }
+    private fun seatName(i: Int): String = OnlineSeatMapper.seatDisplayName(
+        localSeat = i,
+        isOnline = isOnline(),
+        isHost = isHost(),
+        myName = getNickname(),
+        peers = getPeerNames()
+    )
 
     fun startGame(modeId: String) {
         stopTimers()
         mode = modeId
         btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
         selectedIds.clear()
-        landlord = -1
+        flow.reset() // 随机决定首叫席位，重置叫分/加倍全部状态
+        lastBidScore = 0
         lastCombo = null; lastPlayer = -1; passCount = 0
         for (i in 0..2) { playedCards[i] = null; passedFlags[i] = false }
-        multiplier = 1; laiziRank = null; firstPdk = false
+        laiziRank = null; firstPdk = false
         mingpai = false; playCounts.fill(0); myBombsPlayed = 0
         isDealing = true; triggerDropIds = emptySet(); seenCounts.fill(0)
         if (autoPlay) toggleAutoPlay(false)
@@ -1046,6 +1101,22 @@ class CardTableView(
         }
         tvMode.text = GAME_CATALOG.find { it.id == modeId }?.title ?: "斗地主"
         dipaiBox.visibility = if (isPdk) View.GONE else View.VISIBLE
+        syncSeq = 0
+        lastSyncId = 0
+        finishedSyncSeq = -1
+
+        if (isOnline() && !isHost()) {
+            // 开局零竞态：客户端绝不本地随机洗牌/发牌/跑 AI，只清空旧牌桌并主动请求房主权威快照
+            for (i in 0..2) hands[i].clear()
+            dipai = emptyList()
+            isDealing = false
+            phase = "waiting_sync"
+            turn = 0
+            tvPrompt.text = "📡 等待房主发牌同步..."
+            renderAll()
+            onSendGameAction(JSONObject().apply { put("action", "card_sync_req") })
+            return
+        }
 
         if (isPdk) {
             val deck = CardRules.createDeck(false).filter {
@@ -1059,14 +1130,9 @@ class CardTableView(
             tvPrompt.text = "正在发牌..."
             renderAll()
             runOneByOneDeal {
-                tvPrompt.text = if (turn == 0) "你持有红桃3，滑动或点击选牌出牌！" else "${seatName(turn)} 持有红桃3先出"
-                renderActionBar()
                 if (isOnline() && isHost()) broadcastDealSnapshot()
-                if (turn != 0) handler.postDelayed({ aiPlay() }, 700)
-                else {
-                    startTurnClock(15)
-                    if (autoPlay && phase == "playing") handler.postDelayed({ runAutoPlayTurn() }, 550)
-                }
+                scheduleNextTurn()
+                if (turn == 0) tvPrompt.text = "你持有红桃3，滑动或点击选牌出牌！"
             }
         } else {
             val deck = if (modeId == "ddz-noshuffle") {
@@ -1079,15 +1145,12 @@ class CardTableView(
             hands[2] = CardRules.sortCards(deck.subList(34, 51).toMutableList())
             dipai = deck.subList(51, 54).toList()
             if (modeId == "ddz-laizi") laiziRank = Random.nextInt(3, 16)
-            phase = "bidding"; turn = 0
+            // phase/turn 由 flow.reset() 统一初始化为 bidding / 随机首叫席位
             tvPrompt.text = "正在发牌..."
             renderAll()
             runOneByOneDeal {
                 if (isOnline() && isHost()) broadcastDealSnapshot()
-                tvPrompt.text = "请叫地主（可明牌×3翻倍）"
-                renderActionBar()
-                startTurnClock(15)
-                if (autoPlay && phase == "bidding") handler.postDelayed({ bid(1) }, 500)
+                scheduleBidding()
             }
         }
     }
@@ -1242,8 +1305,12 @@ class CardTableView(
 
     private fun toggleMingpai() {
         if (phase != "bidding" || isDealing || mingpai) return
+        if (isOnline() && !isHost()) {
+            requestBid(3)
+            return
+        }
         mingpai = true
-        multiplier *= 3
+        flow.setMingpai()
         SoundFx.win()
         TableFx.vibrate(context, false)
         burstFx.playStraightStreak("明牌 ×3")
@@ -1252,58 +1319,182 @@ class CardTableView(
         bid(3)
     }
 
-    private fun bid(score: Int, fromRemote: Boolean = false) {
-        if (phase != "bidding" || isDealing) return
-        stopTurnClock()
-        SoundFx.chip()
-        val baseMul = if (mingpai) 3 else 1
-        if (score > 0) {
-            VoiceEngine.playLandlord(0)
-            landlord = 0; multiplier = score * baseMul
-            triggerDropIds = dipai.map { it.id }.toSet()
-            hands[0].addAll(dipai); CardRules.sortCards(hands[0])
-            tvPrompt.text = "你成为地主（${score}分）！是否加倍？"
-        } else {
-            VoiceEngine.playPass(0)
-            landlord = if (Random.nextBoolean()) 1 else 2; multiplier = 2 * baseMul
-            hands[landlord].addAll(dipai); CardRules.sortCards(hands[landlord])
-            tvPrompt.text = "${seatName(landlord)} 抢得地主！是否加倍？"
-        }
-        if (!fromRemote && isOnline()) {
-            onSendGameAction(JSONObject().apply {
-                put("action", "card_bid"); put("score", score); put("landlord", landlord); put("mult", multiplier)
-            })
-        }
-        phase = "doubling"; turn = landlord
-        renderAll()
-        startTurnClock(10)
-        if (autoPlay) handler.postDelayed({ chooseDouble(1) }, 500)
+    /** 客户端仅发送叫分请求，由房主权威结算并广播完整快照（含地主绝对席位与底牌归属）。 */
+    private fun requestBid(score: Int) {
+        if (phase != "bidding" || isDealing || turn != 0) return
+        onSendGameAction(JSONObject().apply {
+            put("action", "card_bid_req")
+            put("seat", OnlineSeatMapper.localToHost(0, isHost(), 3))
+            put("score", score)
+        })
+        tvPrompt.text = "📡 等待房主确认叫分..."
+        renderActionBar()
     }
 
+    /** 客户端仅发送加倍请求，由房主权威结算并广播。 */
+    private fun requestDouble(factor: Int) {
+        if (phase != "doubling" || turn != 0) return
+        onSendGameAction(JSONObject().apply {
+            put("action", "card_double_req")
+            put("seat", OnlineSeatMapper.localToHost(0, isHost(), 3))
+            put("factor", factor)
+        })
+        tvPrompt.text = "📡 等待房主确认加倍..."
+        renderActionBar()
+    }
+
+    /** 客户端仅发送出牌/不出请求，由房主校验后广播权威牌桌状态。 */
+    private fun requestPlay(cards: List<PlayingCard>) {
+        if (phase != "playing" || turn != 0 || isDealing) return
+        onSendGameAction(JSONObject().apply {
+            put("action", "card_play_req")
+            put("seat", OnlineSeatMapper.localToHost(0, isHost(), 3))
+            put("ids", JSONArray(cards.map { it.id }))
+        })
+        stopTurnClock()
+        tvPrompt.text = "📡 等待房主确认出牌..."
+        renderActionBar()
+    }
+
+    /** 仅单机非 0 席位与联机房主侧补位 AI（席位 2）可由本机驱动；客户端与远端真人席位永不驱动。 */
+    private fun canRunLocalAiAt(seat: Int): Boolean {
+        if (seat !in 1..2) return false
+        return if (isOnline()) OnlineSeatMapper.isHostAiSeat(seat, isHost(), 3) else true
+    }
+
+    /** 联机时只有房主执行权威叫分；房主席位 1 只接受客户端 card_bid_req，席位 2 由房主 AI 决策。 */
+    private fun bid(score: Int, fromRemote: Boolean = false) {
+        if (phase != "bidding" || isDealing) return
+        if (isOnline()) {
+            if (!isHost()) return
+            if (turn == 1 && !fromRemote) return
+            if (turn !in 0..2) return
+        }
+        val result = flow.applyBid(turn, score) ?: return
+        stopTurnClock()
+        SoundFx.chip()
+        lastBidScore = result.validScore
+        if (result.validScore > 0) VoiceEngine.playLandlord(result.seat) else VoiceEngine.playPass(result.seat)
+        if (result.biddingEnded) {
+            // 叫分结束：3 张底牌归入地主手牌并排序亮出，进入轮流加倍
+            triggerDropIds = dipai.map { it.id }.toSet()
+            hands[result.landlord].addAll(dipai)
+            CardRules.sortCards(hands[result.landlord])
+            tvPrompt.text = if (result.validScore > 0) {
+                if (result.landlord == 0) "你成为地主（${result.winningBid}分）！是否加倍？"
+                else "${seatName(result.landlord)} 叫${result.winningBid}分抢得地主！"
+            } else {
+                if (result.landlord == 0) "三家均不叫，你以1分兜底成为地主！是否加倍？"
+                else "三家均不叫，${seatName(result.landlord)} 以1分兜底成为地主！"
+            }
+            if (isOnline() && isHost()) broadcastDealSnapshot()
+            scheduleDoubling()
+        } else {
+            tvPrompt.text = if (result.validScore > 0) "${seatName(result.seat)} 叫${result.validScore}分" else "${seatName(result.seat)} 不叫"
+            if (isOnline() && isHost()) broadcastDealSnapshot()
+            scheduleBidding()
+        }
+    }
+
+    /** 联机时只有房主执行权威加倍并广播快照；3 家表态完后由地主先出牌。 */
     private fun chooseDouble(factor: Int, fromRemote: Boolean = false) {
         if (phase != "doubling") return
+        if (isOnline()) {
+            if (!isHost()) return
+            if (turn == 1 && !fromRemote) return
+        }
+        val result = flow.applyDouble(turn, factor) ?: return
         stopTurnClock()
-        if (factor > 1) {
-            multiplier *= factor
+        if (result.validFactor > 1) {
             SoundFx.win()
-            TableFx.vibrate(context, factor >= 4)
-            val lbl = if (factor >= 4) "超级加倍 ×4！" else "加倍 ×2！"
+            TableFx.vibrate(context, result.validFactor >= 4)
+            val lbl = if (result.validFactor >= 4) "超级加倍 ×4！" else "加倍 ×2！"
             showBanner(lbl)
             burstFx.playStraightStreak(lbl)
             VoiceEngine.speakTts(lbl, 0)
         } else {
             SoundFx.chip()
         }
-        if (!fromRemote && isOnline()) {
-            onSendGameAction(JSONObject().apply { put("action", "card_double"); put("factor", factor) })
+        if (isOnline() && isHost()) broadcastDealSnapshot()
+        if (result.doublingEnded) scheduleNextTurn() else scheduleDoubling()
+    }
+
+    /** 本机托管叫分：仅在轮到本地席位时评估合法叫分（0 或高于当前最高分）。 */
+    private fun runAutoBid() {
+        if (!autoPlay || phase != "bidding" || turn != 0 || isDealing) return
+        val score = DdzBiddingFlow.suggestBid(hands[0].map { it.rank }, flow.highestBid)
+        if (isOnline() && !isHost()) requestBid(score) else bid(score)
+    }
+
+    /** 本机托管加倍：仅在轮到本地席位时决定是否加倍。 */
+    private fun runAutoDouble() {
+        if (!autoPlay || phase != "doubling" || turn != 0) return
+        val factor = DdzBiddingFlow.suggestDouble(hands[0].map { it.rank })
+        if (isOnline() && !isHost()) requestDouble(factor) else chooseDouble(factor)
+    }
+
+    private fun scheduleBidding() {
+        if (phase != "bidding" || isDealing) return
+        renderAll()
+        tvPrompt.text = if (turn == 0) "请叫分（可明牌×3翻倍）" else "等待 ${seatName(turn)} 叫分..."
+        if (turn == 0) {
+            startTurnClock(15)
+            if (autoPlay) handler.postDelayed({ runAutoBid() }, 450L)
+            return
         }
-        phase = "playing"; turn = landlord
+        // 客户端绝不驱动任何其他席位的本地 AI；房主席位 1 等待远端 card_bid_req
+        val seat = turn
+        if (canRunLocalAiAt(seat)) {
+            handler.postDelayed({
+                if (phase != "bidding" || turn != seat || isDealing) return@postDelayed
+                val score = DdzBiddingFlow.suggestBid(hands[seat].map { it.rank }, flow.highestBid)
+                bid(score)
+            }, 650L)
+        }
+    }
+
+    private fun scheduleDoubling() {
+        if (phase != "doubling") return
+        renderAll()
+        tvPrompt.text = if (turn == 0) "请选择是否加倍" else "等待 ${seatName(turn)} 选择加倍..."
+        if (turn == 0) {
+            startTurnClock(10)
+            if (autoPlay) handler.postDelayed({ runAutoDouble() }, 450L)
+            return
+        }
+        // 客户端绝不驱动任何其他席位的本地 AI；房主席位 1 等待远端 card_double_req
+        val seat = turn
+        if (canRunLocalAiAt(seat)) {
+            handler.postDelayed({
+                if (phase != "doubling" || turn != seat) return@postDelayed
+                chooseDouble(DdzBiddingFlow.suggestDouble(hands[seat].map { it.rank }))
+            }, 650L)
+        }
+    }
+
+    /** 统一调度下一回合：客户端零本地 AI；房主绝不把远端真人 seat 1 当 AI 托管。 */
+    private fun scheduleNextTurn() {
+        if (phase != "playing" || isDealing) return
+        if (isOnline() && !isHost()) {
+            tvPrompt.text = if (turn == 0) "轮到你出牌（支持滑动连选）" else "等待 ${seatName(turn)} 出牌..."
+            renderAll()
+            if (turn == 0) {
+                startTurnClock(15)
+                if (autoPlay) handler.postDelayed({ runAutoPlayTurn() }, 450L)
+            }
+            return
+        }
+        if (isOnline() && isHost() && turn == 1) {
+            tvPrompt.text = "等待 ${seatName(1)} 出牌..."
+            renderAll()
+            return
+        }
         tvPrompt.text = if (turn == 0) "轮到你出牌（支持滑动连选）" else "等待 ${seatName(turn)} 出牌..."
         renderAll()
-        if (turn != 0) handler.postDelayed({ aiPlay() }, 820)
+        if (turn != 0) handler.postDelayed({ aiPlay() }, 780)
         else {
             startTurnClock(15)
-            if (autoPlay && phase == "playing") handler.postDelayed({ runAutoPlayTurn() }, 550)
+            if (autoPlay && phase == "playing") handler.postDelayed({ runAutoPlayTurn() }, 450L)
         }
     }
 
@@ -1342,7 +1533,7 @@ class CardTableView(
             onToast("跑得快规则：有牌必管！可点「提示」"); return
         }
         selectedIds.clear()
-        executePlay(0, emptyList())
+        if (isOnline() && !isHost()) requestPlay(emptyList()) else executePlay(0, emptyList())
     }
 
     private fun playerPlay() {
@@ -1355,20 +1546,19 @@ class CardTableView(
         val prev = if (lastPlayer == 0) null else lastCombo
         if (!CardRules.canBeat(combo, prev)) { onToast("所选牌型无法大过上家"); return }
         selectedIds.clear()
-        executePlay(0, picked, combo)
+        if (isOnline() && !isHost()) requestPlay(picked) else executePlay(0, picked, combo)
     }
 
     private fun executePlay(seat: Int, cards: List<PlayingCard>, pre: CardCombo? = null, fromRemote: Boolean = false) {
+        if (isOnline() && !isHost() && !fromRemote) return
         if (seat == 0) stopTurnClock()
-        if (!fromRemote && seat == 0 && isOnline()) {
-            onSendGameAction(JSONObject().apply {
-                put("action", "card_play"); put("seat", seat)
-                put("ids", JSONArray(cards.map { it.id }))
-            })
-        }
         if (cards.isEmpty()) {
             playedCards[seat] = null; passedFlags[seat] = true; passCount++
-            if (passCount >= 2) { lastCombo = null; lastPlayer = -1; passCount = 0 }
+            if (passCount >= 2) {
+                // 两家连过开启新轮次：重置先手并清空上一轮牌桌与「不要」气泡
+                lastCombo = null; lastPlayer = -1; passCount = 0
+                for (i in 0..2) { playedCards[i] = null; passedFlags[i] = false }
+            }
             SoundFx.card()
             VoiceEngine.playPass(seat)
         } else {
@@ -1404,18 +1594,13 @@ class CardTableView(
                 VoiceEngine.speakCombo(combo, cards, seat)
             }
         }
-        turn = (seat + 1) % 3
+        turn = OnlineSeatMapper.nextHostSeat(seat, 3)
         if (lastPlayer == turn) {
             for (i in 0..2) { playedCards[i] = null; passedFlags[i] = false }
             lastCombo = null
         }
-        tvPrompt.text = if (turn == 0) "轮到你出牌（支持滑动连选）" else "等待 ${seatName(turn)} 出牌..."
-        renderAll()
-        if (turn != 0) handler.postDelayed({ aiPlay() }, 780)
-        else {
-            startTurnClock(15)
-            if (autoPlay && phase == "playing") handler.postDelayed({ runAutoPlayTurn() }, 550)
-        }
+        if (isOnline() && isHost()) broadcastDealSnapshot()
+        scheduleNextTurn()
     }
 
     private fun toggleAutoPlay(enable: Boolean) {
@@ -1429,10 +1614,14 @@ class CardTableView(
         }
         btnAutoPlay.setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
         if (autoPlay) {
-            onToast("已开启 AI 托管，点任意牌可随时接管")
-            if (!isDealing) {
-                if (phase == "bidding") handler.postDelayed({ bid(1) }, 450)
-                else if (phase == "playing" && turn == 0) handler.postDelayed({ runAutoPlayTurn() }, 450)
+            onToast("已开启 AI 托管，点任意牌或再点托管可随时接管")
+            // 房主与客户端各自独立托管：仅在轮到本地席位（turn == 0）时自动操作，绝不驱动其他席位 AI
+            if (!isDealing && turn == 0) {
+                when (phase) {
+                    "bidding" -> handler.postDelayed({ runAutoBid() }, 450L)
+                    "doubling" -> handler.postDelayed({ runAutoDouble() }, 450L)
+                    "playing" -> handler.postDelayed({ runAutoPlayTurn() }, 450L)
+                }
             }
         }
     }
@@ -1442,7 +1631,7 @@ class CardTableView(
         val prev = if (lastPlayer == 0) null else lastCombo
         val move = CardRules.findSmartMove(hands[0], prev, laiziRank, firstPdk, 0, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
         selectedIds.clear()
-        executePlay(0, move ?: emptyList())
+        if (isOnline() && !isHost()) requestPlay(move ?: emptyList()) else executePlay(0, move ?: emptyList())
     }
 
     private fun openTableChat() {
@@ -1525,90 +1714,189 @@ class CardTableView(
 
     private fun aiPlay() {
         if (phase != "playing" || turn == 0) return
+        // 客户端绝不运行任何本地 AI；房主也绝不把远端真人（房主席位 1）当 AI 自动出牌
+        if (isOnline() && (!isHost() || !OnlineSeatMapper.isHostAiSeat(turn, isHost(), 3))) return
         val seat = turn
         val prev = if (lastPlayer == seat) null else lastCombo
         val move = CardRules.findSmartMove(hands[seat], prev, laiziRank, firstPdk, seat, landlord, lastPlayer, intArrayOf(hands[0].size, hands[1].size, hands[2].size))
         executePlay(seat, move ?: emptyList())
     }
 
+    /** 房主唯一权威状态快照：所有席位字段均为房主绝对席位，seq 单调递增保证客户端按序覆盖。 */
     fun broadcastDealSnapshot() {
         if (!isOnline() || !isHost()) return
         fun enc(list: List<PlayingCard>) = JSONArray().apply {
             list.forEach { c -> put(JSONObject().apply { put("id", c.id); put("r", c.rank); put("s", c.suit); put("red", c.isRed) }) }
         }
+        val seq = ++syncSeq
         onSendGameAction(JSONObject().apply {
             put("action", "card_sync")
-            put("syncId", System.currentTimeMillis())
+            put("seq", seq); put("syncId", seq.toLong()); put("reset", seq == 1)
             put("mode", mode)
             put("phase", phase)
             put("turn", turn)
             put("landlord", landlord)
             put("mult", multiplier)
             put("laizi", laiziRank ?: -1)
+            put("baseScore", baseScore)
+            put("firstPdk", firstPdk)
+            put("lastPlayer", lastPlayer)
+            put("passCount", passCount)
+            put("winner", if (phase == "over") lastWinnerSeat else -1)
             put("h0", enc(hands[0])); put("h1", enc(hands[1])); put("h2", enc(hands[2]))
             put("dipai", enc(dipai))
+            put("p0", enc(playedCards[0] ?: emptyList()))
+            put("p1", enc(playedCards[1] ?: emptyList()))
+            put("p2", enc(playedCards[2] ?: emptyList()))
+            put("passed", JSONArray().apply { for (s in 0..2) put(passedFlags[s]) })
+            put("playCounts", JSONArray().apply { for (s in 0..2) put(playCounts[s]) })
+            // 叫分/加倍权威状态（均为房主绝对席位），确保双端按钮禁用、倒计时、轮次提示与底牌亮出一致
+            put("bidStartSeat", flow.startSeat)
+            put("highestBid", flow.highestBid)
+            put("highestBidder", flow.highestBidder)
+            put("bidsTaken", flow.bidsTaken)
+            put("seatBids", JSONArray().apply { flow.seatBids.forEach { put(it) } })
+            put("winningBid", flow.winningBid)
+            put("doubledCount", flow.doubledCount)
+            put("seatDoubles", JSONArray().apply { flow.seatDoubles.forEach { put(it) } })
         })
     }
 
     fun onRemoteGameAction(obj: JSONObject) {
         when (obj.optString("action")) {
-            "card_sync" -> {
-                if (isHost()) return
-                val sid = obj.optLong("syncId", 0L)
-                if (sid > 0L && sid == lastSyncId) return
-                lastSyncId = sid
-                fun dec(arr: JSONArray?): MutableList<PlayingCard> {
-                    val out = mutableListOf<PlayingCard>()
-                    if (arr != null) {
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            out.add(PlayingCard(o.getInt("id"), o.getInt("r"), o.getString("s"), o.getBoolean("red")))
-                        }
-                    }
-                    return out
+            "card_sync_req" -> if (isHost()) broadcastDealSnapshot()
+            "card_sync" -> if (!isHost()) applyAuthoritativeSnapshot(obj)
+            "card_bid_req" -> {
+                if (!isHost() || phase != "bidding") return
+                val reqHostSeat = OnlineSeatMapper.hostToLocal(obj.optInt("seat", 1), true, 3)
+                if (reqHostSeat == 1 && turn == 1) bid(obj.optInt("score", 0), fromRemote = true)
+            }
+            "card_double_req" -> {
+                if (!isHost() || phase != "doubling") return
+                val reqHostSeat = OnlineSeatMapper.hostToLocal(obj.optInt("seat", 1), true, 3)
+                if (reqHostSeat == 1 && turn == 1) chooseDouble(obj.optInt("factor", 1), fromRemote = true)
+            }
+            "card_play_req", "card_play" -> handleRemotePlayRequest(obj)
+        }
+    }
+
+    /** 房主校验远端真人（房主席位 1）的出牌请求，权威执行后广播完整快照。 */
+    private fun handleRemotePlayRequest(obj: JSONObject) {
+        if (!isHost() || phase != "playing" || isDealing) return
+        val reqSeat = OnlineSeatMapper.hostToLocal(obj.optInt("seat", 1), true, 3)
+        if (reqSeat != 1 || turn != reqSeat) return
+        val arr = obj.optJSONArray("ids")
+        val ids = HashSet<Int>()
+        if (arr != null) for (i in 0 until arr.length()) ids.add(arr.optInt(i))
+        val picked = hands[reqSeat].filter { it.id in ids }
+        val prev = if (lastPlayer == reqSeat) null else lastCombo
+        val handSizes = intArrayOf(hands[0].size, hands[1].size, hands[2].size)
+        val fallbackMove = CardRules.findSmartMove(hands[reqSeat], prev, laiziRank, firstPdk, reqSeat, landlord, lastPlayer, handSizes)
+        if (picked.isEmpty()) {
+            val canPass = lastCombo != null && lastPlayer != reqSeat &&
+                !(mode == "pdk-classic" && CardRules.findBestMove(hands[reqSeat], lastCombo, null, false) != null)
+            if (canPass) executePlay(reqSeat, emptyList(), fromRemote = true)
+            else executePlay(reqSeat, fallbackMove ?: listOf(hands[reqSeat].first()), fromRemote = true)
+            return
+        }
+        val combo = CardRules.analyzeCombo(picked, laiziRank)
+        if (combo == null || !CardRules.canBeat(combo, prev) || (firstPdk && picked.none { it.rank == 3 && it.suit == "♥" })) {
+            onToast("远端出牌不合法，已按最小可出牌代打")
+            executePlay(reqSeat, fallbackMove ?: emptyList(), fromRemote = true)
+        } else {
+            executePlay(reqSeat, picked, combo, fromRemote = true)
+        }
+    }
+
+    /** 客户端按 OnlineSeatMapper 将房主绝对席位映射为本地席位，完整覆盖本地牌桌状态。 */
+    private fun applyAuthoritativeSnapshot(obj: JSONObject) {
+        val sid = obj.optLong("seq", obj.optLong("syncId", 0L))
+        val isReset = obj.optBoolean("reset", false)
+        if (sid <= 0L || (!isReset && sid <= lastSyncId)) return
+        lastSyncId = sid
+        fun dec(arr: JSONArray?): MutableList<PlayingCard> {
+            val out = mutableListOf<PlayingCard>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    out.add(PlayingCard(o.getInt("id"), o.getInt("r"), o.getString("s"), o.getBoolean("red")))
                 }
-                stopTimers()
-                selectedIds.clear()
-                mode = obj.optString("mode", mode)
-                hands[0] = dec(obj.optJSONArray("h1"))
-                hands[1] = dec(obj.optJSONArray("h2"))
-                hands[2] = dec(obj.optJSONArray("h0"))
-                dipai = dec(obj.optJSONArray("dipai"))
-                val lz = obj.optInt("laizi", -1)
-                laiziRank = if (lz > 0) lz else null
-                multiplier = obj.optInt("mult", 1)
-                landlord = obj.optInt("landlord", -1)
-                phase = obj.optString("phase", "bidding")
-                turn = obj.optInt("turn", 0)
-                tvPrompt.text = when (phase) {
-                    "bidding" -> "请叫地主（可明牌×3翻倍）"
-                    "doubling" -> "请选择是否加倍"
-                    else -> if (turn == 0) "轮到你出牌" else "等待 ${seatName(turn)} 出牌"
+            }
+            return out
+        }
+        fun mapSeat(hostSeat: Int): Int = OnlineSeatMapper.hostToLocal(hostSeat, isHost(), 3)
+        val isFirstSync = phase == "waiting_sync"
+        stopTimers()
+        selectedIds.clear()
+        mode = obj.optString("mode", mode)
+        baseScore = obj.optInt("baseScore", baseScore)
+        firstPdk = obj.optBoolean("firstPdk", false)
+        val lz = obj.optInt("laizi", -1)
+        laiziRank = if (lz > 0) lz else null
+        dipai = dec(obj.optJSONArray("dipai"))
+        for (h in 0..2) {
+            val local = mapSeat(h)
+            hands[local] = dec(obj.optJSONArray("h$h"))
+            playedCards[local] = dec(obj.optJSONArray("p$h")).let { if (it.isEmpty()) null else it }
+            playCounts[local] = if (playedCards[local] == null) 0 else 1
+        }
+        val passed = obj.optJSONArray("passed")
+        val counts = obj.optJSONArray("playCounts")
+        for (h in 0..2) {
+            passedFlags[mapSeat(h)] = passed?.optBoolean(h) ?: false
+            if (counts != null) playCounts[mapSeat(h)] = counts.optInt(h, playCounts[mapSeat(h)])
+        }
+        seenCounts.fill(0)
+        for (s in 0..2) playedCards[s]?.forEach { if (it.rank in 3..17) seenCounts[it.rank]++ }
+        val hostSeatBids = IntArray(3) { -1 }
+        obj.optJSONArray("seatBids")?.let { arr ->
+            for (h in 0 until minOf(3, arr.length())) hostSeatBids[h] = arr.optInt(h, -1)
+        }
+        val hostSeatDoubles = IntArray(3)
+        obj.optJSONArray("seatDoubles")?.let { arr ->
+            for (h in 0 until minOf(3, arr.length())) hostSeatDoubles[h] = arr.optInt(h, 0)
+        }
+        // 按 OnlineSeatMapper 映射全部席位相关字段，客户端按钮禁用/倒计时/轮次提示与房主完全一致
+        flow.restore(DdzFlowState(
+            startSeat = mapSeat(obj.optInt("bidStartSeat", 0)),
+            turn = mapSeat(obj.optInt("turn", 0)),
+            phase = obj.optString("phase", "playing"),
+            highestBid = obj.optInt("highestBid", 0),
+            highestBidder = mapSeat(obj.optInt("highestBidder", -1)),
+            bidsTaken = obj.optInt("bidsTaken", 0),
+            seatBids = (0..2).map { hostSeatBids[OnlineSeatMapper.localToHost(it, isHost(), 3)] },
+            landlord = mapSeat(obj.optInt("landlord", -1)),
+            winningBid = obj.optInt("winningBid", 0),
+            multiplier = obj.optInt("mult", 1),
+            doubledCount = obj.optInt("doubledCount", 0),
+            seatDoubles = (0..2).map { hostSeatDoubles[OnlineSeatMapper.localToHost(it, isHost(), 3)] }
+        ))
+        lastPlayer = mapSeat(obj.optInt("lastPlayer", -1))
+        isDealing = false
+        lastCombo = if (lastPlayer in 0..2) playedCards[lastPlayer]?.let { CardRules.analyzeCombo(it, laiziRank) } else null
+        passCount = obj.optInt("passCount", 0)
+        renderAll()
+        if (isFirstSync) onToast("📡 已与房主同步牌局")
+        when (phase) {
+            "bidding" -> scheduleBidding()
+            "doubling" -> scheduleDoubling()
+            "playing" -> scheduleNextTurn()
+            "over" -> {
+                val winner = mapSeat(obj.optInt("winner", -1))
+                if (winner in 0..2 && sid != finishedSyncSeq) {
+                    finishedSyncSeq = sid
+                    finishGame(winner)
                 }
-                onToast("📡 已与房主同步牌局")
-                renderAll()
-            }
-            "card_bid" -> {
-                if (phase == "bidding") bid(obj.optInt("score", 0), fromRemote = true)
-            }
-            "card_double" -> {
-                if (phase == "doubling") chooseDouble(obj.optInt("factor", 1), fromRemote = true)
-            }
-            "card_play" -> {
-                val rSeat = obj.optInt("seat", 1)
-                val localSeat = if (rSeat == 0) 2 else 1
-                val arr = obj.optJSONArray("ids")
-                val ids = mutableSetOf<Int>()
-                if (arr != null) for (i in 0 until arr.length()) ids.add(arr.getInt(i))
-                val cards = hands[localSeat].filter { it.id in ids }
-                if (phase == "playing") executePlay(localSeat, cards, fromRemote = true)
             }
         }
     }
 
+    private var lastWinnerSeat = -1
+
     private fun finishGame(winnerSeat: Int) {
         stopTurnClock()
         phase = "over"
+        lastWinnerSeat = winnerSeat
         val isPdk = mode == "pdk-classic"
         val won: Boolean
         var desc: String
@@ -1620,7 +1908,8 @@ class CardTableView(
             val lWon = winnerSeat == landlord
             val isSpring = lWon && (0..2).filter { it != landlord }.all { playCounts[it] == 0 }
             val isAntiSpring = !lWon && landlord in 0..2 && playCounts[landlord] <= 1
-            if (isSpring || isAntiSpring) {
+            if ((isSpring || isAntiSpring) && (!isOnline() || isHost())) {
+                // 客户端倍数直接采用房主权威值，绝不二次翻倍
                 wasSpring = true
                 multiplier *= 2
                 val tag = if (isSpring) "🌸 春天 ×2！" else "⚡ 反春天 ×2！"
@@ -1631,6 +1920,10 @@ class CardTableView(
             won = (landlord == 0 && lWon) || (landlord != 0 && !lWon)
             val springSuffix = if (isSpring) " · 🌸春天翻倍" else if (isAntiSpring) " · ⚡反春天翻倍" else ""
             desc = if (lWon) "地主 ${seatName(landlord)} 获胜（${multiplier}倍$springSuffix）" else "农民联手获胜（${multiplier}倍$springSuffix）"
+        }
+        if (isOnline() && isHost()) {
+            // 结算倍数确定后广播最终权威快照，确保双端地主/倍数/胜负完全一致
+            broadcastDealSnapshot()
         }
         renderAll()
         val delta = baseScore * multiplier * if (won) 1 else -1
@@ -1669,31 +1962,53 @@ class CardTableView(
     private fun renderActionBar() {
         actionBar.removeAllViews()
         val gap = context.dp(8)
-        if (isDealing) {
+        btnAutoPlay.isEnabled = true
+        if (phase == "waiting_sync") {
+            actionBar.addView(TextView(context).apply {
+                text = "📡 等待房主发牌同步..."; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            })
+        } else if (isDealing) {
             actionBar.addView(TextView(context).apply {
                 text = "🃏 正在发牌中..."; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             })
         } else if (phase == "bidding") {
-            listOf(0 to "不叫", 1 to "1分", 2 to "2分", 3 to "3分抢地主").forEachIndexed { idx, (sc, lbl) ->
-                val style = when (sc) { 0 -> "crimson"; 3 -> "gold"; else -> "jade" }
-                val b = context.makeStyledButton(lbl, style, 11.5f) { bid(sc) }.apply {
-                    setPadding(context.dp(11), context.dp(5), context.dp(11), context.dp(5)); includeFontPadding = false; minHeight = 0; minimumHeight = 0
+            if (turn == 0) {
+                listOf(0 to "不叫", 1 to "1分", 2 to "2分", 3 to "3分抢地主").forEachIndexed { idx, (sc, lbl) ->
+                    val style = when (sc) { 0 -> "crimson"; 3 -> "gold"; else -> "jade" }
+                    val b = context.makeStyledButton(lbl, style, 11.5f) {
+                        if (isOnline() && !isHost()) requestBid(sc) else bid(sc)
+                    }.apply {
+                        setPadding(context.dp(11), context.dp(5), context.dp(11), context.dp(5)); includeFontPadding = false; minHeight = 0; minimumHeight = 0
+                        setEnabledStyled(DdzBiddingFlow.isLegalBid(sc, flow.highestBid))
+                    }
+                    actionBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) leftMargin = gap })
                 }
-                actionBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) leftMargin = gap })
-            }
-            if (!mingpai) {
-                val bm = context.makeStyledButton("☀️ 明牌×3", "gold", 11.5f) { toggleMingpai() }.apply {
-                    setPadding(context.dp(11), context.dp(5), context.dp(11), context.dp(5)); includeFontPadding = false; minHeight = 0; minimumHeight = 0
+                if (!mingpai && !(isOnline() && !isHost())) {
+                    val bm = context.makeStyledButton("☀️ 明牌×3", "gold", 11.5f) { toggleMingpai() }.apply {
+                        setPadding(context.dp(11), context.dp(5), context.dp(11), context.dp(5)); includeFontPadding = false; minHeight = 0; minimumHeight = 0
+                    }
+                    actionBar.addView(bm, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = gap })
                 }
-                actionBar.addView(bm, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = gap })
+            } else {
+                actionBar.addView(TextView(context).apply {
+                    text = "等待 ${seatName(turn)} 叫分..."; setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                })
             }
         } else if (phase == "doubling") {
-            listOf(1 to "不加倍", 2 to "加倍 ×2", 4 to "🔥 超级加倍 ×4").forEachIndexed { idx, (fac, lbl) ->
-                val style = when (fac) { 1 -> "dark"; 2 -> "jade"; else -> "gold" }
-                val b = context.makeStyledButton(lbl, style, 12f) { chooseDouble(fac) }.apply {
-                    setPadding(context.dp(13), context.dp(5), context.dp(13), context.dp(5)); includeFontPadding = false; minHeight = 0; minimumHeight = 0
+            if (turn == 0) {
+                listOf(1 to "不加倍", 2 to "加倍 ×2", 4 to "🔥 超级加倍 ×4").forEachIndexed { idx, (fac, lbl) ->
+                    val style = when (fac) { 1 -> "dark"; 2 -> "jade"; else -> "gold" }
+                    val b = context.makeStyledButton(lbl, style, 12f) {
+                        if (isOnline() && !isHost()) requestDouble(fac) else chooseDouble(fac)
+                    }.apply {
+                        setPadding(context.dp(13), context.dp(5), context.dp(13), context.dp(5)); includeFontPadding = false; minHeight = 0; minimumHeight = 0
+                    }
+                    actionBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) leftMargin = gap })
                 }
-                actionBar.addView(b, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { if (idx > 0) leftMargin = gap })
+            } else {
+                actionBar.addView(TextView(context).apply {
+                    text = "等待 ${seatName(turn)} 选择加倍..."; setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                })
             }
         } else if (phase == "playing" && turn == 0) {
             val picked = hands[0].filter { it.id in selectedIds }
@@ -1715,7 +2030,8 @@ class CardTableView(
             }
         } else {
             actionBar.addView(TextView(context).apply {
-                text = "对手思考出牌中..."; setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                text = if (isOnline() && isHost() && phase == "playing" && turn == 1) "等待 ${seatName(1)} 出牌..." else "对手思考出牌中..."
+                setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             })
         }
     }
@@ -1728,7 +2044,7 @@ class CardTableView(
 
         dipaiBox.removeAllViews()
         dipaiBox.addView(TextView(context).apply { text = "底牌 "; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f) })
-        if (phase == "bidding") {
+        if (phase == "bidding" || phase == "waiting_sync") {
             repeat(3) {
                 dipaiBox.addView(PlayingCardView(context, null, faceDown = true, compact = true), LinearLayout.LayoutParams(context.dp(17), context.dp(23)).apply { leftMargin = context.dp(2) })
             }
@@ -1754,5 +2070,122 @@ class CardTableView(
         renderPlayedBox(bottomPlayedBox, 0)
         handFan.setHand(hands[0], selectedIds, laiziRank)
         renderActionBar()
+    }
+
+    /** 仅导出单机、未结束的牌局快照；联机局或已结束局返回 null。 */
+    fun exportCheckpoint(): CardCheckpoint? {
+        if (isOnline() || phase == "idle" || phase == "over") return null
+        return CardCheckpoint(
+            schemaVersion = CURRENT_SCHEMA_VERSION,
+            mode = mode,
+            savedAtMs = System.currentTimeMillis(),
+            hands = hands.map { it.toList() },
+            dipai = dipai.toList(),
+            phase = phase,
+            landlord = landlord,
+            turn = turn,
+            baseScore = baseScore,
+            multiplier = multiplier,
+            laiziRank = laiziRank,
+            lastCombo = lastCombo,
+            lastPlayer = lastPlayer,
+            passCount = passCount,
+            playedCards = playedCards.map { it?.toList() },
+            passedFlags = passedFlags.toList(),
+            firstPdk = firstPdk,
+            seenCounts = seenCounts.toList(),
+            playCounts = playCounts.toList(),
+            myBombsPlayed = myBombsPlayed,
+            mingpai = mingpai,
+            bidScore = lastBidScore,
+            autoPlay = autoPlay,
+            bidStartSeat = flow.startSeat,
+            highestBid = flow.highestBid,
+            highestBidder = flow.highestBidder,
+            bidsTaken = flow.bidsTaken,
+            seatBids = flow.seatBids.toList(),
+            doubledCount = flow.doubledCount,
+            seatDoubles = flow.seatDoubles.toList(),
+            winningBid = flow.winningBid,
+            mingpaiMultiplier = flow.mingpaiMultiplier
+        )
+    }
+
+    /** 恢复断点并刷新界面、重启当前回合/AI 调度与倒计时。 */
+    fun restoreCheckpoint(cp: GameCheckpoint): Boolean {
+        if (cp !is CardCheckpoint || isOnline() || cp.mode != mode) return false
+        if (cp.hands.size != 3 || cp.playedCards.size != 3 || cp.passedFlags.size != 3 ||
+            cp.seenCounts.size != 18 || cp.playCounts.size != 3 || cp.turn !in 0..2 ||
+            cp.phase !in setOf("bidding", "doubling", "playing")) return false
+        stopTimers()
+        selectedIds.clear()
+        for (i in 0..2) {
+            hands[i] = cp.hands[i].toMutableList()
+            playedCards[i] = cp.playedCards[i]?.toList()
+            passedFlags[i] = cp.passedFlags[i]
+            playCounts[i] = cp.playCounts[i]
+        }
+        dipai = cp.dipai.toList()
+        phase = cp.phase
+        landlord = cp.landlord
+        turn = cp.turn
+        baseScore = cp.baseScore
+        multiplier = cp.multiplier
+        laiziRank = cp.laiziRank
+        lastCombo = cp.lastCombo
+        lastPlayer = cp.lastPlayer
+        passCount = cp.passCount
+        firstPdk = cp.firstPdk
+        for (i in 0..17) seenCounts[i] = cp.seenCounts[i]
+        myBombsPlayed = cp.myBombsPlayed
+        mingpai = cp.mingpai
+        lastBidScore = cp.bidScore
+        autoPlay = cp.autoPlay
+        // 旧版存档缺少叫分/加倍字段时由默认值安全回退，保证 schemaVersion=1 向后兼容
+        flow.restore(DdzFlowState(
+            startSeat = cp.bidStartSeat,
+            turn = cp.turn,
+            phase = cp.phase,
+            highestBid = cp.highestBid,
+            highestBidder = cp.highestBidder,
+            bidsTaken = cp.bidsTaken,
+            seatBids = cp.seatBids,
+            landlord = cp.landlord,
+            winningBid = cp.winningBid,
+            multiplier = cp.multiplier,
+            doubledCount = cp.doubledCount,
+            seatDoubles = cp.seatDoubles,
+            mingpaiMultiplier = cp.mingpaiMultiplier
+        ))
+        isDealing = false
+        triggerDropIds = emptySet()
+        dealOverlay.removeAllViews()
+        btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
+        btnAutoPlay.text = if (autoPlay) "🤖 托管中" else "🤖 托管"
+        btnAutoPlay.setTextColor(if (autoPlay) Palette.TEXT_DARK else Palette.GOLD_LIGHT)
+        btnAutoPlay.background = if (autoPlay) {
+            context.gradBg(0xFFF3D277.toInt(), 0xFFB8861B.toInt(), 11, 0xAAFFF2C6.toInt(), 1)
+        } else {
+            context.roundBg(0x66000000, 11, 0x55D4AF37, 1)
+        }
+        btnAutoPlay.setPadding(context.dp(8), context.dp(4), context.dp(8), context.dp(4))
+        tvMode.text = GAME_CATALOG.find { it.id == mode }?.title ?: "斗地主"
+        dipaiBox.visibility = if (mode == "pdk-classic") View.GONE else View.VISIBLE
+        tvPrompt.text = when (phase) {
+            "bidding" -> "请叫分（可明牌×3翻倍）"
+            "doubling" -> "请选择是否加倍"
+            else -> if (turn == 0) "轮到你出牌（支持滑动连选）" else "等待 ${seatName(turn)} 出牌..."
+        }
+        renderAll()
+        resumeCardSchedule()
+        return true
+    }
+
+    private fun resumeCardSchedule() {
+        when (phase) {
+            "bidding" -> scheduleBidding()
+            "doubling" -> scheduleDoubling()
+            "playing" -> scheduleNextTurn()
+        }
     }
 }

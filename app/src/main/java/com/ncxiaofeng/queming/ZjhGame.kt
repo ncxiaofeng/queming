@@ -21,7 +21,8 @@ object ZjhRules {
         val s = cards.sortedByDescending { zjhRank(it.rank) }
         val r = s.map { zjhRank(it.rank) }
         val sameSuit = s[0].suit == s[1].suit && s[1].suit == s[2].suit
-        val straight = (r[0] == r[1] + 1 && r[1] == r[2] + 1) || (r[0] == 14 && r[1] == 3 && r[2] == 2)
+        val wheelStraight = r[0] == 14 && r[1] == 3 && r[2] == 2
+        val straight = (r[0] == r[1] + 1 && r[1] == r[2] + 1) || wheelStraight
         val triple = r[0] == r[1] && r[1] == r[2]
         val pair = r[0] == r[1] || r[1] == r[2]
         val (cat, name) = when {
@@ -32,7 +33,13 @@ object ZjhRules {
             pair -> 1 to "对子"
             else -> 0 to "单张"
         }
-        val score = cat * 1_000_000L + r[0] * 10_000L + r[1] * 100L + r[2]
+        // A-3-2 顺子/顺金按 3-2-1 计分；对子先比对子点数再比单张散牌，避免倒挂
+        val cmp = when {
+            (cat == 2 || cat == 4) && wheelStraight -> listOf(3, 2, 1)
+            cat == 1 -> if (r[0] == r[1]) listOf(r[0], r[2], 0) else listOf(r[1], r[0], 0)
+            else -> r
+        }
+        val score = cat * 1_000_000L + cmp[0] * 10_000L + cmp[1] * 100L + cmp[2]
         return ZjhEval(cat, name, score)
     }
 }
@@ -82,6 +89,28 @@ class ZjhTableView(
     private lateinit var btnCompare: TextView
     private lateinit var btnFold: TextView
 
+    private val topBar = LinearLayout(context)
+    private val arena = LinearLayout(context)
+    private val playerZone = LinearLayout(context)
+    private val footerBar = LinearLayout(context)
+    private val topBarBasePadH = context.dp(10)
+    private val arenaBasePadH = context.dp(10)
+    private val playerZoneBasePadH = context.dp(10)
+    private val footerBasePadH = context.dp(12)
+    private var safeLeft = 0
+    private var safeRight = 0
+
+    /** 横屏挖孔安全区：根节点与绿绒/底栏背景全出血，仅内部文字与按钮安全避让。 */
+    fun setSafeAreaInsets(left: Int, right: Int) {
+        safeLeft = left.coerceAtLeast(0)
+        safeRight = right.coerceAtLeast(0)
+        setPadding(0, 0, 0, 0)
+        topBar.setPadding(topBarBasePadH + safeLeft, context.dp(5), topBarBasePadH + safeRight, context.dp(3))
+        arena.setPadding(arenaBasePadH + safeLeft, context.dp(4), arenaBasePadH + safeRight, context.dp(4))
+        playerZone.setPadding(playerZoneBasePadH + safeLeft, context.dp(2), playerZoneBasePadH + safeRight, context.dp(5))
+        footerBar.setPadding(footerBasePadH + safeLeft, context.dp(4), footerBasePadH + safeRight, context.dp(4))
+    }
+
     init {
         orientation = VERTICAL
         setPadding(0, 0, 0, 0)
@@ -96,10 +125,10 @@ class ZjhTableView(
             }
 
         // 1. 顶部精简栏：[🏠] [🔊/🔇] [欢乐炸金花] [第 X/10 轮 · 单注 XXX] --- [重开]
-        val topBar = LinearLayout(context).apply {
+        topBar.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(10), context.dp(5), context.dp(10), context.dp(3))
+            setPadding(topBarBasePadH, context.dp(5), topBarBasePadH, context.dp(3))
         }
         val btnHome = compactBtn("🏠", "dark", 11f) { onBackLobby() }
         btnMute.apply {
@@ -144,10 +173,10 @@ class ZjhTableView(
         addView(topBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // 2. 中间三栏牌桌区（weight = 1f）：[龙哥] | [总奖池 + 日志] | [十三妹]
-        val arena = LinearLayout(context).apply {
+        arena.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(10), context.dp(4), context.dp(10), context.dp(4))
+            setPadding(arenaBasePadH, context.dp(4), arenaBasePadH, context.dp(4))
         }
 
         fun makeOppPanel(
@@ -250,10 +279,10 @@ class ZjhTableView(
         addView(arena, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
         // 3. 玩家手牌与操作区：手牌 + 牌型提示 + 单行紧凑操作按钮
-        val playerZone = LinearLayout(context).apply {
+        playerZone.apply {
             orientation = VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(context.dp(10), context.dp(2), context.dp(10), context.dp(5))
+            setPadding(playerZoneBasePadH, context.dp(2), playerZoneBasePadH, context.dp(5))
         }
         val handRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -298,10 +327,10 @@ class ZjhTableView(
         addView(playerZone, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // 4. 底部满宽深色金边信息栏：左侧玩家头像+昵称+已下注，中间金豆余额，右侧规则提示
-        val footerBar = LinearLayout(context).apply {
+        footerBar.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(12), context.dp(4), context.dp(12), context.dp(4))
+            setPadding(footerBasePadH, context.dp(4), footerBasePadH, context.dp(4))
             background = context.roundBg(0xCC061913.toInt(), 0, 0x55D4AF37, 1)
         }
         footerBar.addView(playerAvatar, LayoutParams(context.dp(24), context.dp(24)))
@@ -512,5 +541,44 @@ class ZjhTableView(
         btnRaise.setEnabledStyled(!over)
         btnCompare.setEnabledStyled(!over)
         btnFold.setEnabledStyled(!over)
+    }
+
+    /** 仅导出单机、未结束的炸金花快照；已结束局返回 null。 */
+    fun exportCheckpoint(): ZjhCheckpoint? {
+        if (over || hands[0].isEmpty()) return null
+        return ZjhCheckpoint(
+            schemaVersion = CURRENT_SCHEMA_VERSION,
+            mode = "zjh-classic",
+            savedAtMs = System.currentTimeMillis(),
+            hands = hands.map { it.toList() },
+            bets = bets.toList(),
+            looked = looked.toList(),
+            folded = folded.toList(),
+            pot = pot,
+            unitBet = unitBet,
+            round = round,
+            log = tvLog.text.toString()
+        )
+    }
+
+    /** 恢复断点并完整刷新三家手牌、下注、看牌/弃牌与操作栏。 */
+    fun restoreCheckpoint(cp: GameCheckpoint): Boolean {
+        if (cp !is ZjhCheckpoint || cp.mode != "zjh-classic") return false
+        if (cp.hands.size != 3 || cp.bets.size != 3 || cp.looked.size != 3 || cp.folded.size != 3) return false
+        for (i in 0..2) {
+            hands[i] = cp.hands[i].toList()
+            bets[i] = cp.bets[i]
+            looked[i] = cp.looked[i]
+            folded[i] = cp.folded[i]
+        }
+        pot = cp.pot
+        unitBet = cp.unitBet
+        round = cp.round
+        over = false
+        pendingDealAnim = false
+        btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
+        tvLog.text = cp.log
+        renderAll()
+        return true
     }
 }

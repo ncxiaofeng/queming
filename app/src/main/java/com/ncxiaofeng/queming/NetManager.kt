@@ -12,9 +12,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.Closeable
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -29,10 +33,9 @@ import java.nio.charset.StandardCharsets
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
-
-data class LanRoomInfo(val hostName: String, val code: String, val ip: String)
-data class BtDeviceInfo(val name: String, val address: String, val bonded: Boolean)
 
 class NetManager(private val activity: Activity) {
     companion object {
@@ -40,10 +43,14 @@ class NetManager(private val activity: Activity) {
         const val REQ_BT_PERMS = 2001
         private const val LAN_TCP_PORT = 18842
         private const val LAN_UDP_PORT = 18843
+        private const val DISCOVERY_DURATION_MS = 7000L
     }
 
+    private class LanConnection(val connId: String, val sock: Socket, val out: OutputStream)
+
     var mode: String = "offline" // offline | lan | bt
-    val peers = CopyOnWriteArrayList<String>()
+    private val peerRegistry = PeerRegistry()
+    val peers: CopyOnWriteArrayList<String> = peerRegistry.peers
     val chatLogs = CopyOnWriteArrayList<String>()
     val discoveredLanRooms = CopyOnWriteArrayList<LanRoomInfo>()
     val discoveredBtDevices = CopyOnWriteArrayList<BtDeviceInfo>()
@@ -58,7 +65,7 @@ class NetManager(private val activity: Activity) {
     var onPeerJoined: ((String) -> Unit)? = null
     private val clientId: String = UUID.randomUUID().toString()
     val isHost: Boolean get() = lanHosting || btHosting
-    val isOnline: Boolean get() = peers.isNotEmpty()
+    val isOnline: Boolean get() = peerRegistry.isOnline
 
     private var btAdapter: BluetoothAdapter? = null
     private var btServer: BluetoothServerSocket? = null
@@ -69,9 +76,28 @@ class NetManager(private val activity: Activity) {
     @Volatile private var btHosting = false
 
     private var lanServer: ServerSocket? = null
+    private val lanConnections = CopyOnWriteArrayList<LanConnection>()
     private val lanOuts = CopyOnWriteArrayList<OutputStream>()
     @Volatile private var lanHosting = false
     @Volatile private var lanScanning = false
+    @Volatile private var keepAliveRunning = false
+
+    // Wi-Fi MulticastLock（建房与搜房各自独立持有，避免提前互相释放）
+    private var hostMulticastLock: WifiManager.MulticastLock? = null
+    private var discoveryMulticastLock: WifiManager.MulticastLock? = null
+
+    // mDNS (NsdManager) 搜房/建房兜底
+    private var nsdManager: NsdManager? = null
+    private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
+    private var nsdDiscoveryListener: NsdManager.DiscoveryListener? = null
+    @Volatile private var nsdDiscovering = false
+    private val nsdResolveExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "queming-nsd-resolve").apply { isDaemon = true }
+    }
+    // 单线程 FIFO 发送，保证房主权威状态快照的 seq 顺序到达客户端
+    private val sendExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "queming-send").apply { isDaemon = true }
+    }
 
     private val btReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -93,11 +119,204 @@ class NetManager(private val activity: Activity) {
     init {
         val mgr = activity.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         btAdapter = mgr?.adapter
+        nsdManager = activity.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
         chatLogs.add("[系统] 支持局域网自动搜房 / 6位短房号 / 原生蓝牙直连。")
     }
 
     private fun notifyUi() = activity.runOnUiThread { onStateChanged?.invoke() }
     private fun toast(msg: String) = activity.runOnUiThread { onToast?.invoke(msg) }
+
+    private fun closeQuietly(c: Closeable?) {
+        try { c?.close() } catch (_: Exception) {}
+    }
+
+    private fun refreshMode() {
+        mode = when {
+            lanHosting || lanConnections.isNotEmpty() -> "lan"
+            btHosting || btSocket != null -> "bt"
+            else -> "offline"
+        }
+    }
+
+    /** 进入建房/直连活跃状态时启动或更新前台保活；全部断开时停止。 */
+    private fun syncKeepAlive() {
+        val active = lanHosting || btHosting || isOnline
+        if (!active && !keepAliveRunning) return
+        keepAliveRunning = active
+        if (active) {
+            NetKeepAliveService.start(activity, "雀鸣联机保持中 · $mode")
+        } else {
+            NetKeepAliveService.stop(activity)
+        }
+    }
+
+    private fun acquireMulticastLock(tag: String): WifiManager.MulticastLock? {
+        return try {
+            val wifi = activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+            val lock = wifi.createMulticastLock(tag)
+            lock.setReferenceCounted(false)
+            lock.acquire()
+            lock
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun releaseMulticastLock(lock: WifiManager.MulticastLock?) {
+        try {
+            if (lock?.isHeld == true) lock.release()
+        } catch (_: Exception) {}
+    }
+
+    private fun releaseHostMulticastLock() {
+        releaseMulticastLock(hostMulticastLock)
+        hostMulticastLock = null
+    }
+
+    private fun releaseDiscoveryMulticastLock() {
+        releaseMulticastLock(discoveryMulticastLock)
+        discoveryMulticastLock = null
+    }
+
+    private fun registerNsdService(nickname: String, code: String, ip: String) {
+        val mgr = nsdManager ?: return
+        unregisterNsdService()
+        val info = NsdServiceInfo().apply {
+            serviceName = "queming-$code"
+            serviceType = NetProtocol.NSD_SERVICE_TYPE
+            port = LAN_TCP_PORT
+            setAttribute("nickname", nickname)
+            setAttribute("code", code)
+            setAttribute("ip", ip)
+        }
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(info: NsdServiceInfo) {}
+            override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+            override fun onServiceUnregistered(info: NsdServiceInfo) {}
+            override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+        }
+        nsdRegistrationListener = listener
+        try {
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: IllegalArgumentException) {
+            nsdRegistrationListener = null
+        } catch (_: Exception) {
+            nsdRegistrationListener = null
+        }
+    }
+
+    private fun unregisterNsdService() {
+        val listener = nsdRegistrationListener ?: return
+        nsdRegistrationListener = null
+        try {
+            nsdManager?.unregisterService(listener)
+        } catch (_: IllegalArgumentException) {
+            // 重复反注册或注册未完成，安全吞掉
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun addDiscoveredRoom(name: String, code: String, ip: String) {
+        if (ip.isBlank() || !NetProtocol.isValidIpv4(ip)) return
+        if (discoveredLanRooms.none { it.ip == ip }) {
+            discoveredLanRooms.add(LanRoomInfo(name, code, ip))
+            notifyUi()
+        }
+    }
+
+    private fun resolveNsdService(service: NsdServiceInfo) {
+        val mgr = nsdManager ?: return
+        try {
+            // NsdManager 同一时刻仅支持一个 resolve，串行执行避免 Android 抛 IllegalArgumentException
+            nsdResolveExecutor.execute {
+                try {
+                    mgr.resolveService(service, object : NsdManager.ResolveListener {
+                        override fun onResolveFailed(service: NsdServiceInfo, errorCode: Int) {}
+                        override fun onServiceResolved(resolved: NsdServiceInfo) {
+                            val host = resolved.host ?: return
+                            val ip = host.hostAddress ?: return
+                            val attrs = resolved.attributes
+                            val code = attrs["code"]?.toString() ?: ""
+                            val nickname = attrs["nickname"]?.toString()?.trim()
+                            val serviceName = resolved.serviceName?.trim()
+                            val name = when {
+                                !nickname.isNullOrBlank() -> nickname
+                                !serviceName.isNullOrBlank() -> serviceName
+                                else -> ip
+                            }
+                            addDiscoveredRoom(name, code, ip)
+                        }
+                    })
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startNsdDiscovery() {
+        val mgr = nsdManager ?: return
+        stopNsdDiscovery()
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                nsdDiscovering = false
+                stopNsdDiscovery()
+            }
+
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
+                nsdDiscovering = false
+            }
+
+            override fun onDiscoveryStarted(serviceType: String) {
+                nsdDiscovering = true
+            }
+
+            override fun onDiscoveryStopped(serviceType: String) {
+                nsdDiscovering = false
+            }
+
+            override fun onServiceFound(service: NsdServiceInfo) {
+                val type = service.serviceType ?: return
+                if (!type.startsWith(NetProtocol.NSD_SERVICE_TYPE.substring(0, NetProtocol.NSD_SERVICE_TYPE.length - 1))) return
+                resolveNsdService(service)
+            }
+
+            override fun onServiceLost(service: NsdServiceInfo) {}
+        }
+        nsdDiscoveryListener = listener
+        try {
+            mgr.discoverServices(NetProtocol.NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Exception) {
+            nsdDiscoveryListener = null
+            nsdDiscovering = false
+        }
+    }
+
+    private fun stopNsdDiscovery() {
+        val listener = nsdDiscoveryListener ?: return
+        nsdDiscoveryListener = null
+        try {
+            nsdManager?.stopServiceDiscovery(listener)
+        } catch (_: IllegalArgumentException) {
+            // 尚未开始或已停止，安全吞掉
+        } catch (_: Exception) {
+        }
+        nsdDiscovering = false
+    }
+
+    private fun stopLanHosting() {
+        if (!lanHosting) return
+        lanHosting = false
+        closeQuietly(lanServer)
+        lanServer = null
+        releaseHostMulticastLock()
+        unregisterNsdService()
+        hostShortCode = ""
+        hostIp = ""
+        refreshMode()
+        syncKeepAlive()
+        notifyUi()
+    }
 
     fun addLog(sender: String, msg: String) {
         chatLogs.add("[$sender] $msg")
@@ -125,25 +344,6 @@ class NetManager(private val activity: Activity) {
         } catch (_: Exception) { null }
     }
 
-    private fun ipToShortCode(ip: String): String {
-        val p = ip.split(".")
-        if (p.size != 4) return ip
-        val v = ((p[0].toLong() and 0xFFL) shl 24) or
-            ((p[1].toLong() and 0xFFL) shl 16) or
-            ((p[2].toLong() and 0xFFL) shl 8) or
-            (p[3].toLong() and 0xFFL)
-        return v.toString(36).uppercase().padStart(6, '0')
-    }
-
-    private fun decodeCodeOrIp(input: String): String? {
-        val s = input.trim().uppercase()
-        if (s.contains(".")) return s
-        return try {
-            val v = s.toLong(36)
-            "${(v shr 24) and 0xFF}.${(v shr 16) and 0xFF}.${(v shr 8) and 0xFF}.${v and 0xFF}"
-        } catch (_: Exception) { null }
-    }
-
     // ==================== NATIVE LAN ====================
     fun startLanHost(nickname: String) {
         thread(isDaemon = true) {
@@ -153,15 +353,18 @@ class NetManager(private val activity: Activity) {
                     toast("未检测到 Wi-Fi 或热点局域网，请先连入同一网络")
                     return@thread
                 }
-                val code = ipToShortCode(ip)
-                lanServer?.close()
+                val code = NetProtocol.ipToShortCode(ip)
+                closeQuietly(lanServer)
                 lanServer = ServerSocket(LAN_TCP_PORT)
                 lanHosting = true
                 hostShortCode = code
                 hostIp = ip
+                hostMulticastLock = acquireMulticastLock("queming_lan_host")
+                registerNsdService(nickname, code, ip)
                 mode = "lan"
                 addLog("局域网", "房间已创建！6位短房号 $code ($ip)，正在广播...")
                 toast("建房成功！短房号：$code")
+                syncKeepAlive()
                 notifyUi()
 
                 thread(isDaemon = true) {
@@ -177,8 +380,7 @@ class NetManager(private val activity: Activity) {
                     try {
                         DatagramSocket().use { udp ->
                             udp.broadcast = true
-                            val safe = nickname.replace("|", "")
-                            val payload = "QUEMING|$safe|$code|$ip".toByteArray(StandardCharsets.UTF_8)
+                            val payload = NetProtocol.formatUdpBeacon(nickname, code, ip).toByteArray(StandardCharsets.UTF_8)
                             val subnet = ip.substring(0, ip.lastIndexOf('.') + 1) + "255"
                             val b1 = InetAddress.getByName("255.255.255.255")
                             val b2 = InetAddress.getByName(subnet)
@@ -190,9 +392,13 @@ class NetManager(private val activity: Activity) {
                                 Thread.sleep(1500)
                             }
                         }
-                    } catch (_: Exception) {}
+                    } catch (_: Exception) {
+                    } finally {
+                        if (!lanHosting) stopLanHosting()
+                    }
                 }
             } catch (e: Exception) {
+                stopLanHosting()
                 toast("建房失败: ${e.message}")
             }
         }
@@ -202,25 +408,23 @@ class NetManager(private val activity: Activity) {
         if (lanScanning) return
         lanScanning = true
         discoveredLanRooms.clear()
+        discoveryMulticastLock = acquireMulticastLock("queming_lan_discovery")
+        startNsdDiscovery()
         notifyUi()
         toast("正在搜索同一 Wi-Fi / 热点下的房间...")
         thread(isDaemon = true) {
             try {
                 DatagramSocket(LAN_UDP_PORT).use { udp ->
-                    udp.soTimeout = 7000
+                    udp.soTimeout = DISCOVERY_DURATION_MS.toInt()
                     val buf = ByteArray(512)
-                    val end = System.currentTimeMillis() + 7000
+                    val end = System.currentTimeMillis() + DISCOVERY_DURATION_MS
                     while (System.currentTimeMillis() < end && lanScanning) {
                         try {
                             val pkt = DatagramPacket(buf, buf.size)
                             udp.receive(pkt)
                             val msg = String(pkt.data, 0, pkt.length, StandardCharsets.UTF_8)
-                            if (msg.startsWith("QUEMING|")) {
-                                val parts = msg.split("|")
-                                if (parts.size >= 4 && discoveredLanRooms.none { it.ip == parts[3] }) {
-                                    discoveredLanRooms.add(LanRoomInfo(parts[1], parts[2], parts[3]))
-                                    notifyUi()
-                                }
+                            NetProtocol.parseUdpBeacon(msg)?.let { room ->
+                                addDiscoveredRoom(room.hostName, room.code, room.ip)
                             }
                         } catch (_: Exception) {}
                     }
@@ -228,13 +432,15 @@ class NetManager(private val activity: Activity) {
             } catch (_: Exception) {
             } finally {
                 lanScanning = false
+                stopNsdDiscovery()
+                releaseDiscoveryMulticastLock()
                 if (discoveredLanRooms.isEmpty()) toast("暂未搜到广播房间，可直接输入 6 位短码加入")
             }
         }
     }
 
     fun connectLan(codeOrIp: String, myName: String) {
-        val ip = decodeCodeOrIp(codeOrIp)
+        val ip = NetProtocol.decodeCodeOrIp(codeOrIp)
         if (ip == null) {
             toast("短房号或 IP 格式无效")
             return
@@ -243,9 +449,7 @@ class NetManager(private val activity: Activity) {
         thread(isDaemon = true) {
             try {
                 // 作为客户端连入他人房间时，退出本地建房状态避免双房主冲突
-                lanHosting = false
-                try { lanServer?.close() } catch (_: Exception) {}
-                lanServer = null
+                stopLanHosting()
                 val sock = Socket()
                 sock.connect(InetSocketAddress(ip, LAN_TCP_PORT), 4000)
                 attachLanSocket(sock, false, myName)
@@ -256,38 +460,52 @@ class NetManager(private val activity: Activity) {
     }
 
     private fun attachLanSocket(sock: Socket, relay: Boolean, myName: String) {
-        try {
-            val out = sock.getOutputStream()
-            lanOuts.add(out)
-            mode = "lan"
-            val remote = sock.inetAddress?.hostAddress ?: "局域网牌友"
-            if (!peers.contains("📡 $remote")) peers.add("📡 $remote")
-            addLog("局域网", "已直连 $remote！")
-            toast("局域网已连接：$remote")
-            notifyUi()
-            sendJson(JSONObject().put("type", "hello").put("from", myName))
+        val connId = UUID.randomUUID().toString()
+        val out = try {
+            sock.getOutputStream()
+        } catch (e: Exception) {
+            closeQuietly(sock)
+            toast("通道建立失败: ${e.message}")
+            return
+        }
+        val remote = try { sock.inetAddress?.hostAddress ?: "局域网牌友" } catch (_: Exception) { "局域网牌友" }
+        val connection = LanConnection(connId, sock, out)
+        lanConnections.add(connection)
+        lanOuts.add(out)
+        peerRegistry.register(connId, "📡 $remote")
+        mode = "lan"
+        addLog("局域网", "已直连 $remote！")
+        toast("局域网已连接：$remote")
+        syncKeepAlive()
+        notifyUi()
+        sendJson(JSONObject().put("type", "hello").put("from", myName))
 
-            thread(isDaemon = true) {
-                try {
-                    val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        handleIncoming(line, myName)
-                        if (relay) {
-                            val bytes = (line + "\n").toByteArray(StandardCharsets.UTF_8)
-                            for (o in lanOuts) {
-                                if (o !== out) {
-                                    try { o.write(bytes); o.flush() } catch (_: Exception) {}
-                                }
+        thread(isDaemon = true) {
+            try {
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.UTF_8))
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    // 房主侧消费直连客户端的 hello；客户端侧忽略中继过来的他人 hello
+                    handleIncoming(line, myName, connId, acceptHello = relay)
+                    if (relay) {
+                        val bytes = (line + "\n").toByteArray(StandardCharsets.UTF_8)
+                        for (o in lanOuts) {
+                            if (o !== out) {
+                                try { o.write(bytes); o.flush() } catch (_: Exception) {}
                             }
                         }
                     }
-                } catch (_: Exception) {
-                    lanOuts.remove(out)
                 }
+            } catch (_: Exception) {
+            } finally {
+                lanConnections.remove(connection)
+                lanOuts.remove(out)
+                closeQuietly(sock)
+                peerRegistry.unregister(connId)
+                refreshMode()
+                syncKeepAlive()
+                notifyUi()
             }
-        } catch (e: Exception) {
-            toast("通道建立失败: ${e.message}")
         }
     }
 
@@ -380,17 +598,25 @@ class NetManager(private val activity: Activity) {
                 }
                 addLog("蓝牙", "蓝牙房主已开启，等待附近牌友连入...")
                 toast("蓝牙候客已开启，请让好友扫描并点击你的手机")
+                btHosting = true
+                syncKeepAlive()
                 thread(isDaemon = true) {
                     try {
-                        btServer?.close()
-                        btHosting = true
+                        closeQuietly(btServer)
                         btServer = adapter.listenUsingRfcommWithServiceRecord("QueMing", APP_UUID)
                         val client = btServer!!.accept()
                         val peerName = try { client.remoteDevice?.name ?: "蓝牙牌友" } catch (_: SecurityException) { "蓝牙牌友" }
                         attachBtSocket(client, peerName, myName, asHost = true)
-                    } catch (_: Exception) {}
+                    } catch (_: Exception) {
+                        btHosting = false
+                        refreshMode()
+                        syncKeepAlive()
+                        notifyUi()
+                    }
                 }
             } catch (e: Exception) {
+                btHosting = false
+                syncKeepAlive()
                 toast("蓝牙候客失败: ${e.message}")
             }
         }
@@ -405,7 +631,7 @@ class NetManager(private val activity: Activity) {
                     if (adapter.isDiscovering) adapter.cancelDiscovery()
                     // 作为客户端主动连入时，关闭本机蓝牙候客监听，避免双方同时判定为房主导致同步死循环
                     btHosting = false
-                    try { btServer?.close() } catch (_: Exception) {}
+                    closeQuietly(btServer)
                     btServer = null
                     val dev = adapter.getRemoteDevice(address)
                     val sock = dev.createRfcommSocketToServiceRecord(APP_UUID)
@@ -419,31 +645,52 @@ class NetManager(private val activity: Activity) {
     }
 
     private fun attachBtSocket(sock: BluetoothSocket, peerName: String, myName: String, asHost: Boolean) {
+        val connId = UUID.randomUUID().toString()
         try {
-            btSocket?.close()
+            closeQuietly(btSocket)
             btSocket = sock
             btOut = sock.outputStream
-            btHosting = asHost
-            mode = "bt"
-            if (!peers.contains("🔵 $peerName")) peers.add("🔵 $peerName")
-            addLog("蓝牙", "已与 $peerName 建立原生蓝牙直连！")
-            toast("蓝牙直连成功：$peerName")
-            notifyUi()
-            sendJson(JSONObject().put("type", "hello").put("from", myName))
-
-            thread(isDaemon = true) {
-                try {
-                    val reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.UTF_8))
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        handleIncoming(line, myName)
-                    }
-                } catch (_: Exception) {
-                    addLog("蓝牙", "蓝牙连接已断开")
-                }
-            }
         } catch (e: Exception) {
+            if (btSocket === sock) {
+                btSocket = null
+                btOut = null
+            }
+            closeQuietly(sock)
             toast("蓝牙通道失败: ${e.message}")
+            return
+        }
+        btHosting = asHost
+        mode = "bt"
+        peerRegistry.register(connId, "🔵 $peerName")
+        addLog("蓝牙", "已与 $peerName 建立原生蓝牙直连！")
+        toast("蓝牙直连成功：$peerName")
+        syncKeepAlive()
+        notifyUi()
+        sendJson(JSONObject().put("type", "hello").put("from", myName))
+
+        thread(isDaemon = true) {
+            try {
+                val reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.UTF_8))
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    handleIncoming(line, myName, connId, acceptHello = true)
+                }
+            } catch (_: Exception) {
+                addLog("蓝牙", "蓝牙连接已断开")
+            } finally {
+                if (btSocket === sock) {
+                    btSocket = null
+                    btOut = null
+                    btHosting = false
+                    closeQuietly(btServer)
+                    btServer = null
+                }
+                closeQuietly(sock)
+                peerRegistry.unregister(connId)
+                refreshMode()
+                syncKeepAlive()
+                notifyUi()
+            }
         }
     }
 
@@ -464,7 +711,7 @@ class NetManager(private val activity: Activity) {
     private fun sendJson(obj: JSONObject) {
         if (!obj.has("senderId")) obj.put("senderId", clientId)
         val bytes = (obj.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
-        thread(isDaemon = true) {
+        sendExecutor.execute {
             for (o in lanOuts) {
                 try { o.write(bytes); o.flush() } catch (_: Exception) {}
             }
@@ -474,7 +721,7 @@ class NetManager(private val activity: Activity) {
         }
     }
 
-    private fun handleIncoming(raw: String, myName: String) {
+    private fun handleIncoming(raw: String, myName: String, connId: String, acceptHello: Boolean) {
         try {
             val j = JSONObject(raw)
             // 过滤本机发出后被中继回来的回声包，防止任何协议死循环
@@ -482,14 +729,14 @@ class NetManager(private val activity: Activity) {
             val from = j.optString("from", "牌友")
             when (j.optString("type")) {
                 "hello" -> {
-                    if (!peers.contains(from)) peers.add(from)
+                    if (acceptHello) peerRegistry.bindNickname(connId, from)
                     addLog("系统", "$from 加入了牌桌！")
                     sendJson(JSONObject().put("type", "welcome").put("from", myName))
                     notifyUi()
                     activity.runOnUiThread { onPeerJoined?.invoke(from) }
                 }
                 "welcome" -> {
-                    if (!peers.contains(from)) peers.add(from)
+                    peerRegistry.bindNickname(connId, from)
                     notifyUi()
                 }
                 "chat" -> {
@@ -516,12 +763,33 @@ class NetManager(private val activity: Activity) {
         lanHosting = false
         lanScanning = false
         btHosting = false
-        try { lanServer?.close() } catch (_: Exception) {}
+        for (c in lanConnections) {
+            closeQuietly(c.sock)
+        }
+        lanConnections.clear()
+        lanOuts.clear()
+        peerRegistry.clear()
+        discoveredLanRooms.clear()
+        discoveredBtDevices.clear()
+        closeQuietly(lanServer)
+        lanServer = null
         if (btReceiverRegistered) {
             try { activity.unregisterReceiver(btReceiver) } catch (_: Exception) {}
             btReceiverRegistered = false
         }
-        try { btServer?.close() } catch (_: Exception) {}
-        try { btSocket?.close() } catch (_: Exception) {}
+        closeQuietly(btServer)
+        btServer = null
+        closeQuietly(btSocket)
+        btSocket = null
+        btOut = null
+        releaseHostMulticastLock()
+        releaseDiscoveryMulticastLock()
+        unregisterNsdService()
+        stopNsdDiscovery()
+        try { nsdResolveExecutor.shutdownNow() } catch (_: Exception) {}
+        try { sendExecutor.shutdownNow() } catch (_: Exception) {}
+        keepAliveRunning = false
+        NetKeepAliveService.stop(activity)
+        mode = "offline"
     }
 }
