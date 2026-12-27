@@ -5,7 +5,7 @@ package com.ncxiaofeng.queming
  *
  * 统一网络协议坐标系为**房主绝对席位**：
  * - 3 人局：0 = 房主，1 = 远端真实玩家，2 = 房主侧补位 AI；
- * - 4 人局（麻将扩展）：0 = 房主，1 = 远端真实玩家，2/3 = 房主侧补位 AI。
+ * - 4 人局（麻将 / 掼蛋）：0 = 房主，1 = 远端真实玩家，2/3 = 房主侧补位 AI。
  *
  * 客户端本地视角则始终是「本地 0 = 自己 = 房主席位 1」，其余座位按
  * `hostToLocal` 顺时针旋转，因此客户端本地 1/2 对应房主侧 AI 与房主。
@@ -67,6 +67,48 @@ object OnlineSeatMapper {
         return when (localSeat) {
             1 -> peers.getOrNull(0) ?: defaultSeat1
             else -> peers.getOrNull(1) ?: defaultSeat2
+        }
+    }
+
+    /**
+     * 4 人局掼蛋（2v2）的显示昵称映射。
+     *
+     * 房主绝对席位 0=房主、1=远端真人、2=房主对家（队友 AI）、3=房主左家（对手 AI）；
+     * 客户端本地 0=自己（房主席位 1）、1=房主席位 2、2=自己队友（房主席位 3）、3=房主（房主席位 0）。
+     * 客户端仅把 peers[0] 用于左座（房主），其余 AI 席位固定使用国风默认称呼，绝不串台。
+     */
+    fun seatDisplayName4(
+        localSeat: Int,
+        isOnline: Boolean,
+        isHost: Boolean,
+        myName: String,
+        peers: List<String>,
+        defaultSeat1: String = "墨客",
+        defaultSeat2: String = "青衣",
+        defaultSeat3: String = "竹隐"
+    ): String {
+        if (localSeat == 0) return myName
+        if (isOnline && !isHost) {
+            return when (localToHost(localSeat, false, 4)) {
+                0 -> peers.getOrNull(0) ?: "房主"
+                2 -> defaultSeat1
+                3 -> defaultSeat2
+                else -> defaultSeat3
+            }
+        }
+        if (isOnline && isHost) {
+            return when (localSeat) {
+                1 -> peers.getOrNull(0) ?: defaultSeat1
+                2 -> defaultSeat2
+                3 -> defaultSeat3
+                else -> myName
+            }
+        }
+        return when (localSeat) {
+            1 -> peers.getOrNull(0) ?: defaultSeat1
+            2 -> peers.getOrNull(1) ?: defaultSeat2
+            3 -> peers.getOrNull(2) ?: defaultSeat3
+            else -> myName
         }
     }
 

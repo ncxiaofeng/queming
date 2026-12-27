@@ -278,6 +278,8 @@ class MahjongTableView(
     private val swapBar = LinearLayout(context)
     private val tvTingBar = TextView(context)
     private val burstFx = BurstFxView(context)
+    /** 本局轻量牌谱步进流（仅终局写入 .qmr，不参与任何玩法/联机/存档协议） */
+    private val replaySteps = mutableListOf<ReplayStep>()
 
     private val tvMode = TextView(context)
     private val tvLaizi = TextView(context)
@@ -460,7 +462,7 @@ class MahjongTableView(
         clipToPadding = false
         addView(innerContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        // 1. Top-Left Controls: Home | Mute | Mode | Laizi
+        // 1. Top-Left Controls: Home | Mute | ❓ | Mode | Laizi
         val topLeftBar = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val btnHome = compactBtn("🏠", "dark", 11f) { onBackLobby() }
         btnMute.apply {
@@ -485,6 +487,9 @@ class MahjongTableView(
         }
         topLeftBar.addView(btnHome)
         topLeftBar.addView(btnMute, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
+        topLeftBar.addView(compactBtn("❓", "dark", 11f) {
+            GameTutorialUi.showModeTutorial(context, mode)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
         topLeftBar.addView(tvMode, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(5) })
         topLeftBar.addView(tvLaizi, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
         innerContainer.addView(topLeftBar, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
@@ -823,6 +828,7 @@ class MahjongTableView(
 
     fun startGame(modeId: String) {
         stopTimers()
+        replaySteps.clear()
         mode = modeId
         btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
         tvMode.text = GAME_CATALOG.find { it.id == modeId }?.title ?: "麻将"
@@ -1016,6 +1022,7 @@ class MahjongTableView(
     }
 
     private fun onDiscard(seat: Int, tile: MjTile) {
+        replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_DISCARD, ReplayCodec.encodeMjTile(tile.code)))
         seatDiscards[seat].add(tile)
         lastDiscardSeat = seat
         SoundFx.tile()
@@ -1092,6 +1099,7 @@ class MahjongTableView(
                     if (x.code == tile.code) { grp.add(x); it.remove(); rem++ }
                 }
                 melds[s].add(MjMeld("kong", grp))
+                replaySteps.add(ReplayStep(s, ReplayCodec.ACTION_KONG, ReplayCodec.encodeMjTile(tile.code)))
                 MjRules.sortHand(hands[s], laiziCode, que)
                 SoundFx.tile(); VoiceEngine.speakTts("杠！", 0)
                 if (wall.isNotEmpty()) hands[s].add(wall.removeAt(wall.lastIndex))
@@ -1108,6 +1116,7 @@ class MahjongTableView(
                     if (x.code == tile.code) { grp.add(x); it.remove(); rem++ }
                 }
                 melds[s].add(MjMeld("pong", grp))
+                replaySteps.add(ReplayStep(s, ReplayCodec.ACTION_PONG, ReplayCodec.encodeMjTile(tile.code)))
                 MjRules.sortHand(hands[s], laiziCode, que)
                 SoundFx.tile(); VoiceEngine.playPong(s)
                 turn = s; phase = "ai_turn"
@@ -1121,6 +1130,7 @@ class MahjongTableView(
                     val (a, b) = opts.first()
                     hands[s].removeAll { it.id == a.id || it.id == b.id }
                     melds[s].add(MjMeld("chi", listOf(a, b, tile).sortedBy { it.v }))
+                    replaySteps.add(ReplayStep(s, ReplayCodec.ACTION_CHI, ReplayCodec.encodeMjTile(tile.code)))
                     MjRules.sortHand(hands[s], laiziCode, que)
                     SoundFx.tile(); VoiceEngine.speakTts("吃！", 0)
                     turn = s; phase = "ai_turn"
@@ -1141,6 +1151,7 @@ class MahjongTableView(
         pendingIsRobKong = false
         pendingHuSeats = emptyList()
         if (act == "pass") {
+            replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_PASS, 0))
             pendingCanHu = false; pendingCanPong = false; pendingCanKong = false
             pendingChiOptions = emptyList()
             val aiHuSeats = huSeats.filter { it != 0 }
@@ -1161,6 +1172,7 @@ class MahjongTableView(
         }
         if (isRob) return
         if (act == "pong" || act == "kong") {
+            replaySteps.add(ReplayStep(0, if (act == "kong") ReplayCodec.ACTION_KONG else ReplayCodec.ACTION_PONG, ReplayCodec.encodeMjTile(t.code)))
             removeClaimedDiscard(fromSeat, t)
             val need = if (act == "kong") 3 else 2
             val grp = mutableListOf(t); var rem = 0
@@ -1182,6 +1194,7 @@ class MahjongTableView(
             phase = "player_discard"
             renderAll()
         } else if (act == "chi" && pendingChiOptions.isNotEmpty()) {
+            replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_CHI, ReplayCodec.encodeMjTile(t.code)))
             removeClaimedDiscard(fromSeat, t)
             val (a, b) = pendingChiOptions.first()
             pendingChiOptions = emptyList()
@@ -1206,6 +1219,7 @@ class MahjongTableView(
         val ids = grp.map { it.id }.toSet()
         hands[0].removeAll { it.id in ids }
         melds[0].add(MjMeld("ankong", grp))
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_AN_KONG, ReplayCodec.encodeMjTile(code)))
         SoundFx.tile(); TableFx.vibrate(context, false)
         VoiceEngine.speakTts("暗杠！", 0)
         onToast("暗杠！补摸一张")
@@ -1223,6 +1237,7 @@ class MahjongTableView(
         hands[0].remove(tile)
         val old = melds[0][mIdx]
         melds[0][mIdx] = MjMeld("kong", old.tiles + tile)
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_BU_KONG, ReplayCodec.encodeMjTile(code)))
         performAfterBuKong(0, tile, code)
     }
 
@@ -1232,6 +1247,7 @@ class MahjongTableView(
         val ids = grp.map { it.id }.toSet()
         hands[seat].removeAll { it.id in ids }
         melds[seat].add(MjMeld("ankong", grp))
+        replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_AN_KONG, ReplayCodec.encodeMjTile(code)))
         SoundFx.tile(); TableFx.vibrate(context, false)
         VoiceEngine.speakTts("暗杠！", 0)
         if (wall.isNotEmpty()) hands[seat].add(wall.removeAt(wall.lastIndex))
@@ -1246,6 +1262,7 @@ class MahjongTableView(
         hands[seat].removeAll { it.id == tile.id }
         val old = melds[seat][mIdx]
         melds[seat][mIdx] = MjMeld("kong", old.tiles + tile)
+        replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_BU_KONG, ReplayCodec.encodeMjTile(code)))
         performAfterBuKong(seat, tile, code)
     }
 
@@ -1335,9 +1352,11 @@ class MahjongTableView(
                     else -> Triple(false, "牌墙摸完，本局流局（无人被查叫）！", 0)
                 }
                 StatsStore.recordGame(context, mode, won, 1, false, false, 0)
+                ReplayStore.save(context, mode, won, delta, desc, replaySteps)
                 onGameOver(won, desc, delta); return
             }
             StatsStore.recordGame(context, mode, false, 1, false, false, 0)
+            ReplayStore.save(context, mode, false, 0, "牌墙摸完，本局流局（荒庄）！", replaySteps)
             onGameOver(false, "牌墙摸完，本局流局（荒庄）！", 0); return
         }
         var next = (prevSeat + 1) % 4
@@ -1424,7 +1443,14 @@ class MahjongTableView(
 
         var playerMult = 1
         val details = mutableListOf<String>()
+        val huPayload = winningTile?.let { ReplayCodec.encodeMjTile(it.code) } ?: 0
         for (s in winSeats) {
+            val huAction = when {
+                robKong -> ReplayCodec.ACTION_ROB_KONG_HU
+                selfDraw && s == selfDrawSeat -> ReplayCodec.ACTION_SELF_DRAW_HU
+                else -> ReplayCodec.ACTION_HU
+            }
+            replaySteps.add(ReplayStep(s, huAction, huPayload))
             if (winningTile != null && !selfDraw && hands[s].size % 3 == 1 &&
                 hands[s].none { it.id == winningTile.id }) {
                 hands[s].add(winningTile)
@@ -1458,6 +1484,7 @@ class MahjongTableView(
                 val won = 0 in winSeats
                 val delta = if (won) 400 * playerMult else -280 * winSeats.size
                 StatsStore.recordGame(context, mode, won, playerMult, false, won, 0)
+                ReplayStore.save(context, mode, won, delta, "$summary，血战收官！", replaySteps)
                 if (!won) SoundFx.lose()
                 onGameOver(won, "$summary，血战收官！", delta)
             } else {
@@ -1468,6 +1495,7 @@ class MahjongTableView(
             val won = 0 in winSeats
             val delta = (if (won) 350 * playerMult else -240 * winSeats.size)
             StatsStore.recordGame(context, mode, won, playerMult, false, won, 0)
+            ReplayStore.save(context, mode, won, delta, summary, replaySteps)
             if (!won) SoundFx.lose()
             onGameOver(won, summary, delta)
         }

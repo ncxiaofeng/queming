@@ -123,17 +123,23 @@ fun View.setEnabledStyled(enabled: Boolean) {
     alpha = if (enabled) 1f else 0.42f
 }
 
-/** 自适应高度但不超过安全上限的内容滚动容器，保证横屏牌桌与竖屏大厅都完整可滚览。 */
+/** 自适应高度但不超过实时屏幕安全上限的内容滚动容器，防止竖转横旋转瞬间高度溢出把按钮挤出屏幕。 */
 private class QuemingScrollContent(context: Context) : ScrollView(context) {
-    var maxHeightPx: Int = Int.MAX_VALUE
-
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val dm = resources.displayMetrics
+        val liveH = dm.heightPixels
+        val liveLandscape = dm.widthPixels > dm.heightPixels ||
+            resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val liveMaxH = minOf(
+            (liveH * if (liveLandscape) 0.54f else 0.68f).toInt(),
+            liveH - context.dp(160)
+        ).coerceAtLeast(context.dp(100))
         val mode = MeasureSpec.getMode(heightMeasureSpec)
         val size = MeasureSpec.getSize(heightMeasureSpec)
         val cappedSpec = if (mode == MeasureSpec.UNSPECIFIED ||
-            (mode == MeasureSpec.AT_MOST && size > maxHeightPx)
+            (mode == MeasureSpec.AT_MOST && size > liveMaxH)
         ) {
-            MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            MeasureSpec.makeMeasureSpec(liveMaxH, MeasureSpec.AT_MOST)
         } else {
             heightMeasureSpec
         }
@@ -203,7 +209,6 @@ fun Context.createQuemingDialog(
         contentView
     } else {
         QuemingScrollContent(this).apply {
-            maxHeightPx = contentMaxH
             addView(contentView, FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT
             ))
@@ -335,7 +340,9 @@ val GAME_CATALOG = listOf(
     GameModeInfo("mj-guangdong", "mj", "广东推倒胡", "买马翻倍", "136张含风箭牌，节奏明快，胡牌翻开4张买马加倍", "底分 150", "4人局", "🐎"),
     GameModeInfo("mj-hongzhong", "mj", "红中癞子麻将", "百搭大胡", "112张含4张红中万能百搭，七对清一色轻松胡", "底分 200", "4人局", "🀄"),
     GameModeInfo("pdk-classic", "extra", "经典跑得快", "极速竞技", "16张牌黑桃3先手，有牌必管，报单顶大，先出完手牌获胜", "底分 120", "3人局", "⚡"),
-    GameModeInfo("zjh-classic", "extra", "欢乐炸金花", "心理博弈", "三张暗牌闷跟加注比胆识，豹子顺金一决高下", "底注 100", "3人局", "💎")
+    GameModeInfo("zjh-classic", "extra", "欢乐炸金花", "心理博弈", "三张暗牌闷跟加注比胆识，豹子顺金一决高下", "底注 100", "3人局", "💎"),
+    GameModeInfo("gd-classic", "extra", "经典掼蛋", "2v2组队", "两副牌108张，逢人配百搭、同花顺炸弹、进贡升级", "打2起 · 升级赛", "4人2v2", "🂡"),
+    GameModeInfo("rogue-woodcut", "extra", "木刻牌局肉鸽", "无肝构筑", "6关印章倍率构筑，单局10分钟爽感，支持每日固定种子赛", "单机肉鸽", "1人闯关", "🎴")
 )
 
 /**

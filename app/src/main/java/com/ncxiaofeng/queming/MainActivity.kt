@@ -72,6 +72,8 @@ class MainActivity : Activity() {
     private lateinit var cardTable: CardTableView
     private lateinit var mjTable: MahjongTableView
     private lateinit var zjhTable: ZjhTableView
+    private lateinit var gdTable: GuandanTableView
+    private lateinit var rogueTable: RoguelikeTableView
 
     // Active Net dialog live refresh callback
     private var netDialogRefresh: (() -> Unit)? = null
@@ -110,12 +112,14 @@ class MainActivity : Activity() {
                 if (act.startsWith("card_")) cardTable.onRemoteGameAction(obj)
                 else if (act.startsWith("mj_")) mjTable.onRemoteGameAction(obj)
                 else if (act.startsWith("zjh_")) zjhTable.onRemoteGameAction(obj)
+                else if (act.startsWith("gd_")) gdTable.onRemoteGameAction(obj)
             }
             onPeerJoined = {
                 if (netManager.isHost) {
                     if (currentMode?.startsWith("ddz-") == true || currentMode == "pdk-classic") cardTable.broadcastDealSnapshot()
                     else if (currentMode?.startsWith("mj-") == true) mjTable.broadcastDealSnapshot()
                     else if (currentMode == "zjh-classic") zjhTable.broadcastDealSnapshot()
+                    else if (currentMode == "gd-classic") gdTable.broadcastDealSnapshot()
                 }
             }
             onDisconnectedFallback = { showMsg(it) }
@@ -186,6 +190,24 @@ class MainActivity : Activity() {
             isOnline = { netManager.isOnline },
             isHost = { netManager.isHost },
             onSendGameAction = { obj -> netManager.sendGameAction(obj) },
+            onToast = { showMsg(it) },
+            onGameOver = { won, desc, delta -> handleGameOver(won, desc, delta) }
+        )
+        gdTable = GuandanTableView(
+            this,
+            getNickname = { nickname },
+            getPeerNames = { netManager.peers.toList() },
+            getCoins = { coins },
+            isOnline = { netManager.isOnline },
+            isHost = { netManager.isHost },
+            onSendGameAction = { obj -> netManager.sendGameAction(obj) },
+            onBackLobby = { showLobby() },
+            onToast = { showMsg(it) },
+            onGameOver = { won, desc, delta -> handleGameOver(won, desc, delta) }
+        )
+        rogueTable = RoguelikeTableView(
+            this,
+            onBackLobby = { showLobby() },
             onToast = { showMsg(it) },
             onGameOver = { won, desc, delta -> handleGameOver(won, desc, delta) }
         )
@@ -276,6 +298,8 @@ class MainActivity : Activity() {
             cardTable.setSafeAreaInsets(safeLeft, safeRight)
             mjTable.setSafeAreaInsets(safeLeft, safeRight)
             zjhTable.setSafeAreaInsets(safeLeft, safeRight)
+            gdTable.setSafeAreaInsets(safeLeft, safeRight)
+            rogueTable.setSafeAreaInsets(safeLeft, safeRight)
             topHeader.setPadding(
                 topHeader.paddingLeft, topHeaderBasePadTop, topHeader.paddingRight, topHeader.paddingBottom
             )
@@ -333,7 +357,7 @@ class MainActivity : Activity() {
                 text = "📖"; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setPadding(dp(7), dp(5), dp(7), dp(5))
                 background = roundBg(0x66062B20, 8, 0x44D4AF37, 1)
-                setOnClickListener { openRulesDialog() }
+                setOnClickListener { openTutorialHub() }
             }
 
             val btnSettings = TextView(this@MainActivity).apply {
@@ -384,7 +408,7 @@ class MainActivity : Activity() {
             background = gradBg(Palette.WOOD_TOP, Palette.WOOD_BOT, 16, 0x66D4AF37, 2)
         }
         hero.addView(TextView(this).apply {
-            text = "🀄 8大本地玩法 · 📡 局域网自动搜房 / 原生蓝牙"
+            text = "🀄 10大本地玩法 · 📡 局域网自动搜房 / 原生蓝牙"
             setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(10), dp(3), dp(10), dp(3))
             background = roundBg(0x33D4AF37, 99, 0x55D4AF37, 1)
@@ -441,6 +465,7 @@ class MainActivity : Activity() {
         })
         profileCard.addView(nameCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         profileCard.addView(makeStyledButton("🏆 战绩", "jade", 11f) { StatsStore.showStatsDialog(this, nickname, coins) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
+        profileCard.addView(makeStyledButton("📜 牌谱", "gold", 11f) { ReplayStore.showReplayDialog(this) }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
         profileCard.addView(makeStyledButton("✎ 编辑", "dark", 11f) { openProfileDialog() })
         root.addView(profileCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(10)
@@ -456,7 +481,7 @@ class MainActivity : Activity() {
 
     private fun renderCatTabs() {
         catTabBar.removeAllViews()
-        val tabs = listOf("all" to "全部 (8)", "ddz" to "斗地主 (3)", "mj" to "麻将 (3)", "extra" to "拓展 (2)")
+        val tabs = listOf("all" to "全部 (10)", "ddz" to "斗地主 (3)", "mj" to "麻将 (3)", "extra" to "拓展 (4)")
         tabs.forEachIndexed { idx, (cat, lbl) ->
             val active = cat == currentCat
             val btn = TextView(this).apply {
@@ -478,54 +503,70 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildModeCard(m: GameModeInfo): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(11), dp(11), dp(11), dp(11))
+            background = gradBg(0xFF123B2E.toInt(), 0xFF091D17.toInt(), 14, 0x44D4AF37, 1)
+        }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        top.addView(TextView(this).apply {
+            text = m.emblem; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            background = roundBg(0x66000000, 10, 0x55D4AF37, 1)
+        }, LinearLayout.LayoutParams(dp(36), dp(36)))
+        top.addView(View(this), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        top.addView(TextView(this).apply {
+            text = m.tag; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = roundBg(0x28F0C446, 99, 0x55D4AF37, 1)
+        })
+        card.addView(top)
+
+        card.addView(TextView(this).apply {
+            text = m.title; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD); setPadding(0, dp(8), 0, dp(3))
+        })
+        card.addView(TextView(this).apply {
+            text = m.desc; setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 2
+        })
+        card.addView(TextView(this).apply {
+            text = "${m.players} · ${m.stake}"; setTextColor(0xFFFCD34D.toInt()); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setPadding(0, dp(6), 0, dp(8))
+        })
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        if (m.id == "rogue-woodcut") {
+            // 单机肉鸽卡片内仅保留满宽「🎴 单机闯关」按钮，不显示联机约局
+            btnRow.addView(makeStyledButton("🎴 单机闯关", "gold", 12.5f) { launchGame(m.id) },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        } else {
+            btnRow.addView(makeStyledButton("开局", "gold", 12f) { launchGame(m.id) },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+            btnRow.addView(makeStyledButton("约局", "jade", 12f) { openNetDialog(m.id) },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        card.addView(btnRow)
+        return card
+    }
+
+    /** 标准 2 列网格：统一 WRAP_CONTENT 高度，彻底杜绝奇数列 1px 空位占位塌陷导致卡片消失。 */
     private fun renderLobbyCards() {
         lobbyGrid.removeAllViews()
         val items = if (currentCat == "all") GAME_CATALOG else GAME_CATALOG.filter { it.cat == currentCat }
         items.chunked(2).forEach { pair ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, 0, 0, dp(10)) }
-            pair.forEachIndexed { idx, m ->
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(11), dp(11), dp(11), dp(11))
-                    background = gradBg(0xFF123B2E.toInt(), 0xFF091D17.toInt(), 14, 0x44D4AF37, 1)
-                }
-                val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-                top.addView(TextView(this).apply {
-                    text = m.emblem; gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                    background = roundBg(0x66000000, 10, 0x55D4AF37, 1)
-                }, LinearLayout.LayoutParams(dp(36), dp(36)))
-                top.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-                top.addView(TextView(this).apply {
-                    text = m.tag; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                    setPadding(dp(7), dp(2), dp(7), dp(2))
-                    background = roundBg(0x28F0C446, 99, 0x55D4AF37, 1)
+            row.addView(buildModeCard(pair[0]), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(5)
+            })
+            if (pair.size > 1) {
+                row.addView(buildModeCard(pair[1]), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(5)
                 })
-                card.addView(top)
-
-                card.addView(TextView(this).apply {
-                    text = m.title; setTextColor(Palette.GOLD_LIGHT); setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                    setTypeface(null, Typeface.BOLD); setPadding(0, dp(8), 0, dp(3))
+            } else {
+                row.addView(View(this), LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(5)
                 })
-                card.addView(TextView(this).apply {
-                    text = m.desc; setTextColor(Palette.TEXT_SUB); setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    maxLines = 2
-                })
-                card.addView(TextView(this).apply {
-                    text = "${m.players} · ${m.stake}"; setTextColor(0xFFFCD34D.toInt()); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                    setPadding(0, dp(6), 0, dp(8))
-                })
-
-                val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                btnRow.addView(makeStyledButton("开局", "gold", 12f) { launchGame(m.id) }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
-                btnRow.addView(makeStyledButton("约局", "jade", 12f) { openNetDialog(m.id) })
-                card.addView(btnRow)
-
-                row.addView(card, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
-                    if (idx == 0) rightMargin = dp(5) else leftMargin = dp(5)
-                })
-            }
-            if (pair.size == 1) {
-                row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { leftMargin = dp(5) })
             }
             lobbyGrid.addView(row)
         }
@@ -582,6 +623,8 @@ class MainActivity : Activity() {
         dismissGameOverDialog()
         cardTable.stopTimers()
         mjTable.stopTimers()
+        gdTable.stopTimers()
+        rogueTable.stopTimers()
         currentMode = null
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         topHeader.visibility = View.VISIBLE
@@ -590,6 +633,8 @@ class MainActivity : Activity() {
         detachView(cardTable)
         detachView(mjTable)
         detachView(zjhTable)
+        detachView(gdTable)
+        detachView(rogueTable)
         gameHost.removeAllViews()
         gameHost.visibility = View.GONE
         contentScroll.visibility = View.VISIBLE
@@ -612,6 +657,8 @@ class MainActivity : Activity() {
     private fun targetTableFor(modeId: String): View = when {
         modeId.startsWith("ddz-") || modeId == "pdk-classic" -> cardTable
         modeId.startsWith("mj-") -> mjTable
+        modeId == "gd-classic" -> gdTable
+        modeId == "rogue-woodcut" -> rogueTable
         else -> zjhTable
     }
 
@@ -622,6 +669,8 @@ class MainActivity : Activity() {
         when {
             modeId.startsWith("ddz-") || modeId == "pdk-classic" -> cardTable.startGame(modeId)
             modeId.startsWith("mj-") -> mjTable.startGame(modeId)
+            modeId == "gd-classic" -> gdTable.startGame(modeId)
+            modeId == "rogue-woodcut" -> rogueTable.startGame(modeId)
             else -> zjhTable.startGame()
         }
     }
@@ -631,6 +680,8 @@ class MainActivity : Activity() {
         checkBankruptcyRelief()
         cardTable.stopTimers()
         mjTable.stopTimers()
+        gdTable.stopTimers()
+        rogueTable.stopTimers()
         currentMode = modeId
         val targetView = targetTableFor(modeId)
         val alreadyMounted = gameHost.visibility == View.VISIBLE && targetView.parent === gameHost && gameHost.childCount == 1
@@ -644,6 +695,8 @@ class MainActivity : Activity() {
             detachView(cardTable)
             detachView(mjTable)
             detachView(zjhTable)
+            detachView(gdTable)
+            detachView(rogueTable)
             gameHost.removeAllViews()
             val fullLp = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -710,6 +763,8 @@ class MainActivity : Activity() {
                 checkBankruptcyRelief()
                 cardTable.stopTimers()
                 mjTable.stopTimers()
+                gdTable.stopTimers()
+                rogueTable.stopTimers()
                 if (netManager.isOnline && netManager.isHost) {
                     netManager.broadcastStartGame(nickname, mode)
                 }
@@ -736,18 +791,9 @@ class MainActivity : Activity() {
         gameOverOverlay = overlay
     }
 
-    private fun openRulesDialog() {
-        val msg = """
-            🃏 斗地主系列（经典 / 天地癞子 / 不洗牌）
-            支持单张、对子、三带、顺子、连对、飞机、炸弹与王炸。天地癞子每局抽选金底百搭牌；不洗牌场连张聚合、炸弹频发。
-
-            🀄 麻将系列（四川血战 / 广东推倒胡 / 红中癞子）
-            四川血战108张开局定缺、仅碰杠不吃、血战到底；广东推倒胡136张胡牌自动买马；红中癞子4张红中万能百搭。
-
-            ⚡ 拓展棋牌（跑得快 & 欢乐炸金花）
-            跑得快16张黑桃3先出、有牌必管、报单顶大、仅最后一手可少带；炸金花三张暗牌闷跟、加注、随时开牌比大小。
-        """.trimIndent()
-        createQuemingMessageDialog("雀鸣 · 玩法规则速览", msg, positiveText = "知道了")
+    /** 顶栏「📖 玩法教学馆」：10 款玩法分步国风教学一键切换。 */
+    private fun openTutorialHub() {
+        GameTutorialUi.showTutorialHub(this)
     }
 
     private fun currentVersionName(): String = try {
@@ -793,6 +839,8 @@ class MainActivity : Activity() {
         cardTable.invalidate(); cardTable.postInvalidate()
         mjTable.invalidate(); mjTable.postInvalidate()
         zjhTable.invalidate(); zjhTable.postInvalidate()
+        gdTable.invalidate(); gdTable.postInvalidate()
+        rogueTable.invalidate(); rogueTable.postInvalidate()
         rootLayout.invalidate()
     }
 
@@ -919,8 +967,8 @@ class MainActivity : Activity() {
     }
 
     private fun openNetDialog(defaultMode: String = "ddz-classic") {
-        // 全 8 款玩法均支持局域网/蓝牙联机（空位补 ZjhAi / 对应 AI）
-        val onlineModes = GAME_CATALOG
+        // 除单机「木刻牌局肉鸽」外，其余 9 款玩法均支持局域网/蓝牙联机（空位补对应 AI）
+        val onlineModes = GAME_CATALOG.filter { it.id != "rogue-woodcut" }
         var activeTab = "lan"
         var selectedMode = if (onlineModes.any { it.id == defaultMode }) defaultMode else "ddz-classic"
         var btnStart: TextView? = null
@@ -1195,6 +1243,8 @@ class MainActivity : Activity() {
         cardTable.refreshProfile()
         mjTable.refreshProfile()
         zjhTable.refreshProfile()
+        gdTable.refreshProfile()
+        rogueTable.refreshProfile()
     }
 
     private fun openProfileDialog() {
@@ -1342,6 +1392,7 @@ class MainActivity : Activity() {
             mode.startsWith("ddz-") || mode == "pdk-classic" -> cardTable.exportCheckpoint()
             mode.startsWith("mj-") -> mjTable.exportCheckpoint()
             mode == "zjh-classic" -> zjhTable.exportCheckpoint()
+            mode == "gd-classic" -> gdTable.exportCheckpoint()
             else -> null
         } ?: return
         try {
@@ -1375,6 +1426,7 @@ class MainActivity : Activity() {
                     cp is CardCheckpoint -> cardTable.restoreCheckpoint(cp)
                     cp is MahjongCheckpoint -> mjTable.restoreCheckpoint(cp)
                     cp is ZjhCheckpoint -> zjhTable.restoreCheckpoint(cp)
+                    cp is GuandanCheckpoint -> gdTable.restoreCheckpoint(cp)
                     else -> false
                 }
                 if (!restored) {
@@ -1394,6 +1446,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         cardTable.stopTimers()
         mjTable.stopTimers()
+        gdTable.stopTimers()
+        rogueTable.stopTimers()
         VoiceEngine.release()
         SoundFx.release()
         netManager.destroy()

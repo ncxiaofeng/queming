@@ -132,4 +132,71 @@ class OnlineSeatMapperTest {
         assertEquals("左座默认", OnlineSeatMapper.seatDisplayName(1, false, false, me, emptyList(), "左座默认", "右座默认"))
         assertEquals("右座默认", OnlineSeatMapper.seatDisplayName(1, true, false, me, emptyList(), "左座默认", "右座默认"))
     }
+
+    @Test
+    fun fourSeatGuandanTeammateRelationIsRotationInvariant() {
+        // 房主绝对视角：0=房主、1=远端真人、2=房主对家（队友 AI）、3=房主左家（对手 AI）
+        // 客户端本地视角：0=自己（房主席位 1）、1=房主席位 2、2=自己队友（房主席位 3）、3=房主（房主席位 0）
+        assertEquals(0, OnlineSeatMapper.hostToLocal(1, false, 4))
+        assertEquals(1, OnlineSeatMapper.hostToLocal(2, false, 4))
+        assertEquals(2, OnlineSeatMapper.hostToLocal(3, false, 4))
+        assertEquals(3, OnlineSeatMapper.hostToLocal(0, false, 4))
+        assertEquals(1, OnlineSeatMapper.localToHost(0, false, 4))
+        assertEquals(2, OnlineSeatMapper.localToHost(1, false, 4))
+        assertEquals(3, OnlineSeatMapper.localToHost(2, false, 4))
+        assertEquals(0, OnlineSeatMapper.localToHost(3, false, 4))
+
+        // 队友关系 (h+2)%4 在模 4 旋转下保持不变：本地 0 & 本地 2 永远同队
+        for (hostSeat in 0..3) {
+            val hostMate = (hostSeat + 2) % 4
+            val local = OnlineSeatMapper.hostToLocal(hostSeat, false, 4)
+            val localMate = OnlineSeatMapper.hostToLocal(hostMate, false, 4)
+            assertEquals("4 人局队友关系必须旋转不变", (local + 2) % 4, localMate)
+        }
+        assertEquals(2, (0 + 2) % 4)
+
+        // 4 人局 AI 归属：房主只驱动 2/3 号补位 AI，绝不代打远端真人 1 号
+        for (hostSeat in 0..3) {
+            assertEquals(hostSeat >= 2, OnlineSeatMapper.isHostAiSeat(hostSeat, true, 4))
+            assertEquals(hostSeat == 1, OnlineSeatMapper.isRemoteHumanSeat(hostSeat, true, 4))
+            assertFalse(OnlineSeatMapper.isHostAiSeat(hostSeat, false, 4))
+            assertFalse(OnlineSeatMapper.isRemoteHumanSeat(hostSeat, false, 4))
+            assertFalse(OnlineSeatMapper.shouldClientRunAi(false))
+        }
+    }
+
+    @Test
+    fun seatDisplayName4AlignsHostAndClientNamesWithoutCrossover() {
+        val me = "本地玩家"
+        val peers = listOf("房主老张", "多余昵称", "另一昵称")
+        val hostPeers = listOf("远端小李")
+
+        // 单机：本地 1/2/3 依次取 peers 或国风默认称呼
+        assertEquals(me, OnlineSeatMapper.seatDisplayName4(0, false, false, me, peers))
+        assertEquals("房主老张", OnlineSeatMapper.seatDisplayName4(1, false, false, me, peers))
+        assertEquals("多余昵称", OnlineSeatMapper.seatDisplayName4(2, false, false, me, peers))
+        assertEquals("另一昵称", OnlineSeatMapper.seatDisplayName4(3, false, false, me, peers))
+        assertEquals("墨客", OnlineSeatMapper.seatDisplayName4(1, false, false, me, emptyList()))
+        assertEquals("青衣", OnlineSeatMapper.seatDisplayName4(2, false, false, me, emptyList()))
+        assertEquals("竹隐", OnlineSeatMapper.seatDisplayName4(3, false, false, me, emptyList()))
+
+        // 房主视角：本地 1=远端真人，本地 2/3=补位 AI（固定国风称呼，不误用 peers）
+        assertEquals(me, OnlineSeatMapper.seatDisplayName4(0, true, true, me, hostPeers))
+        assertEquals("远端小李", OnlineSeatMapper.seatDisplayName4(1, true, true, me, hostPeers))
+        assertEquals("青衣", OnlineSeatMapper.seatDisplayName4(2, true, true, me, hostPeers))
+        assertEquals("竹隐", OnlineSeatMapper.seatDisplayName4(3, true, true, me, hostPeers))
+        assertEquals("墨客", OnlineSeatMapper.seatDisplayName4(1, true, true, me, emptyList()))
+
+        // 客户端视角：本地左座 3（房主席位 0）显示房主昵称，AI 席位 1/2 绝不串台
+        assertEquals(me, OnlineSeatMapper.seatDisplayName4(0, true, false, me, peers))
+        assertEquals("墨客", OnlineSeatMapper.seatDisplayName4(1, true, false, me, peers))
+        assertEquals("青衣", OnlineSeatMapper.seatDisplayName4(2, true, false, me, peers))
+        assertEquals("房主老张", OnlineSeatMapper.seatDisplayName4(3, true, false, me, peers))
+        assertEquals("房主", OnlineSeatMapper.seatDisplayName4(3, true, false, me, emptyList()))
+        assertEquals("青衣", OnlineSeatMapper.seatDisplayName4(2, true, false, me, listOf("房主老张")))
+        // 自定义默认国风称呼生效
+        assertEquals("右默认", OnlineSeatMapper.seatDisplayName4(1, true, false, me, peers, "右默认", "对默认", "左默认"))
+        assertEquals("对默认", OnlineSeatMapper.seatDisplayName4(2, true, false, me, peers, "右默认", "对默认", "左默认"))
+        assertEquals("房主老张", OnlineSeatMapper.seatDisplayName4(3, true, false, me, peers, "右默认", "对默认", "左默认"))
+    }
 }

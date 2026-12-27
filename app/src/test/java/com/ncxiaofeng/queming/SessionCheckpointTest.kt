@@ -99,6 +99,31 @@ class SessionCheckpointTest {
         log = "你加注至单注 200，\"龙哥\"已跟进\n\t第三轮 ☀️ \\ 特殊字符 \u0001"
     )
 
+    private fun sampleGuandan() = GuandanCheckpoint(
+        schemaVersion = CURRENT_SCHEMA_VERSION,
+        mode = "gd-classic",
+        savedAtMs = 1766880000999L,
+        levelRank = 15,
+        teamLevels = listOf(15, 13),
+        hands = listOf(
+            listOf(c(1, 15, "♥", true), c(2, 16, "🃏"), c(3, 3, "♠\"\\")),
+            listOf(c(4, 17, "👑", true), c(5, 10, "♦", true)),
+            listOf(c(6, 15, "♣"), c(7, 9, "\n\t")),
+            emptyList()
+        ),
+        playedCards = listOf(
+            listOf(c(1, 15, "♥", true), c(2, 16, "🃏")),
+            null,
+            listOf(c(6, 15, "♣")),
+            emptyList()
+        ),
+        passedFlags = listOf(false, true, false, false),
+        finishOrder = listOf(0, 2),
+        turn = 3,
+        lastPlayer = 0,
+        phase = "playing"
+    )
+
     // ==================== CardCheckpoint 往返 ====================
 
     @Test
@@ -193,6 +218,47 @@ class SessionCheckpointTest {
         assertEquals(cp, SessionCheckpointCodec.decode(SessionCheckpointCodec.encode(cp)))
     }
 
+    // ==================== GuandanCheckpoint 往返与缺字段兜底 ====================
+
+    @Test
+    fun guandanCheckpointRoundTripPreservesAllFieldsAndSpecialChars() {
+        val cp = sampleGuandan()
+        val json = SessionCheckpointCodec.encode(cp)
+        assertTrue(json.contains("\"schemaVersion\":1"))
+        assertTrue(json.contains("\"type\":\"guandan\""))
+        assertTrue(json.contains("\"mode\":\"gd-classic\""))
+        assertEquals(cp, SessionCheckpointCodec.decode(json))
+    }
+
+    @Test
+    fun guandanCheckpointRoundTripWithEmptyBranchesAndThreeFinishes() {
+        val cp = sampleGuandan().copy(
+            hands = listOf(emptyList(), emptyList(), emptyList(), emptyList()),
+            playedCards = listOf(null, null, null, null),
+            passedFlags = listOf(false, false, false, false),
+            finishOrder = listOf(1, 3, 0),
+            turn = 2,
+            lastPlayer = -1,
+            phase = "over",
+            teamLevels = listOf(15, 15)
+        )
+        assertEquals(cp, SessionCheckpointCodec.decode(SessionCheckpointCodec.encode(cp)))
+    }
+
+    @Test
+    fun guandanCheckpointMissingOptionalFieldsFallsBackToDefaults() {
+        val base = SessionCheckpointCodec.encode(sampleGuandan())
+        val stripped = listOf("finishOrder", "turn", "lastPlayer", "phase")
+            .fold(base) { json, key -> removeTopLevelField(json, key) }
+        val expected = sampleGuandan().copy(finishOrder = emptyList(), turn = 0, lastPlayer = -1, phase = "playing")
+        assertEquals(expected, SessionCheckpointCodec.decode(stripped))
+        // 必填字段缺失仍必须安全拒绝
+        for (key in listOf("levelRank", "teamLevels", "hands", "playedCards", "passedFlags")) {
+            assertNull("缺少必填字段 $key 必须返回 null", SessionCheckpointCodec.decode(removeTopLevelField(base, key)))
+        }
+        assertNull(SessionCheckpointCodec.decode(base.replaceFirst("\"finishOrder\":[0,2]", "\"finishOrder\":[0,0]")))
+    }
+
     // ==================== 损坏与版本兜底 ====================
 
     @Test
@@ -217,7 +283,8 @@ class SessionCheckpointTest {
         val samples = listOf(
             SessionCheckpointCodec.encode(sampleCard()),
             SessionCheckpointCodec.encode(sampleMahjong()),
-            SessionCheckpointCodec.encode(sampleZjh())
+            SessionCheckpointCodec.encode(sampleZjh()),
+            SessionCheckpointCodec.encode(sampleGuandan())
         )
         for (base in samples) {
             for (bad in listOf(0, 2, 99, -1)) {
@@ -236,8 +303,9 @@ class SessionCheckpointTest {
         val cardJson = SessionCheckpointCodec.encode(sampleCard())
         val mjJson = SessionCheckpointCodec.encode(sampleMahjong())
         val zjhJson = SessionCheckpointCodec.encode(sampleZjh())
-        val badModes = listOf("", "unknown", "ddz", "mj-bad", "zjh-other", "ddz-laizi-extra")
-        for (base in listOf(cardJson, mjJson, zjhJson)) {
+        val gdJson = SessionCheckpointCodec.encode(sampleGuandan())
+        val badModes = listOf("", "unknown", "ddz", "mj-bad", "zjh-other", "ddz-laizi-extra", "gd-bad")
+        for (base in listOf(cardJson, mjJson, zjhJson, gdJson)) {
             for (bad in badModes) {
                 val json = base.replaceFirst("\"mode\":\"${checkpointMode(base)}\"", "\"mode\":\"$bad\"")
                 assertNull("未知 mode=$bad 必须拒绝", SessionCheckpointCodec.decode(json))
@@ -247,8 +315,10 @@ class SessionCheckpointTest {
         assertNull(SessionCheckpointCodec.decode(cardJson.replaceFirst("\"mode\":\"ddz-laizi\"", "\"mode\":\"mj-sichuan\"")))
         assertNull(SessionCheckpointCodec.decode(mjJson.replaceFirst("\"mode\":\"mj-sichuan\"", "\"mode\":\"zjh-classic\"")))
         assertNull(SessionCheckpointCodec.decode(zjhJson.replaceFirst("\"mode\":\"zjh-classic\"", "\"mode\":\"ddz-classic\"")))
+        assertNull(SessionCheckpointCodec.decode(gdJson.replaceFirst("\"mode\":\"gd-classic\"", "\"mode\":\"zjh-classic\"")))
         // 声明的 type 与 mode 冲突
         assertNull(SessionCheckpointCodec.decode(cardJson.replaceFirst("\"type\":\"card\"", "\"type\":\"zjh\"")))
+        assertNull(SessionCheckpointCodec.decode(gdJson.replaceFirst("\"type\":\"guandan\"", "\"type\":\"zjh\"")))
     }
 
     @Test
@@ -266,6 +336,9 @@ class SessionCheckpointTest {
             ),
             SessionCheckpointCodec.encode(sampleZjh()) to listOf(
                 "hands", "bets", "looked", "folded", "pot", "unitBet", "round"
+            ),
+            SessionCheckpointCodec.encode(sampleGuandan()) to listOf(
+                "levelRank", "teamLevels", "hands", "playedCards", "passedFlags"
             )
         )
         for ((base, keys) in cases) {
@@ -285,11 +358,16 @@ class SessionCheckpointTest {
         val zjh = SessionCheckpointCodec.encode(sampleZjh())
         assertNull(SessionCheckpointCodec.decode(zjh.replaceFirst("\"bets\":[400,200,100]", "\"bets\":[400,200]")))
         assertNull(SessionCheckpointCodec.decode(zjh.replaceFirst("\"pot\":700", "\"pot\":null")))
+        val gd = SessionCheckpointCodec.encode(sampleGuandan())
+        assertNull(SessionCheckpointCodec.decode(gd.replaceFirst("\"hands\":[", "\"hands\":[[],[],[]],\"ignored\":[")))
+        assertNull(SessionCheckpointCodec.decode(gd.replaceFirst("\"passedFlags\":[false,true,false,false]", "\"passedFlags\":[false,true]")))
+        assertNull(SessionCheckpointCodec.decode(gd.replaceFirst("\"levelRank\":15", "\"levelRank\":null")))
     }
 
     private fun checkpointMode(json: String): String = when {
         json.contains("\"type\":\"card\"") -> "ddz-laizi"
         json.contains("\"type\":\"mahjong\"") -> "mj-sichuan"
+        json.contains("\"type\":\"guandan\"") -> "gd-classic"
         else -> "zjh-classic"
     }
 

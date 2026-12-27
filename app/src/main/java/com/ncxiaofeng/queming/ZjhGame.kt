@@ -123,6 +123,8 @@ class ZjhTableView(
     private var pendingDealAnim = false
     private val handler = Handler(Looper.getMainLooper())
     private var aiToken = 0
+    /** 本局轻量牌谱步进流（仅终局写入 .qmr，不参与任何玩法/联机/存档协议） */
+    private val replaySteps = mutableListOf<ReplayStep>()
 
     private val btnMute = TextView(context)
     private val tvRound = TextView(context)
@@ -188,7 +190,7 @@ class ZjhTableView(
                 minimumHeight = 0
             }
 
-        // 1. 顶部精简栏：[🏠] [🔊/🔇] [欢乐炸金花] [第 X/10 轮 · 单注 XXX] --- [重开]
+        // 1. 顶部精简栏：[🏠] [🔊/🔇] [❓] [欢乐炸金花] [第 X/10 轮 · 单注 XXX] --- [重开]
         topBar.apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -230,6 +232,9 @@ class ZjhTableView(
 
         topBar.addView(btnHome)
         topBar.addView(btnMute, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
+        topBar.addView(compactBtn("❓", "dark", 11f) {
+            GameTutorialUi.showModeTutorial(context, "zjh-classic")
+        }, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
         topBar.addView(tvTitle, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(6) })
         topBar.addView(tvRound, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(5) })
         topBar.addView(View(context), LayoutParams(0, 1, 1f))
@@ -456,11 +461,17 @@ class ZjhTableView(
         else -> seat
     }
 
+    private fun finishWithReplay(won: Boolean, desc: String, delta: Int) {
+        ReplayStore.save(context, "zjh-classic", won, delta, desc, replaySteps)
+        onGameOver(won, desc, delta)
+    }
+
     private fun canAct(): Boolean = !over && !waitingSync && !folded[0] && turn == 0
     private fun canLook(): Boolean = !over && !waitingSync && !folded[0] && !looked[0]
 
     fun startGame() {
         handler.removeCallbacksAndMessages(null)
+        replaySteps.clear()
         aiToken++
         btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
         syncSeq = 0
@@ -505,6 +516,7 @@ class ZjhTableView(
         }
         if (over || looked[0]) return
         looked[0] = true
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_LOOK, 0))
         SoundFx.card()
         tvLog.text = "你查看了手牌：${ZjhRules.eval(hands[0]).name}"
         renderAll()
@@ -524,6 +536,11 @@ class ZjhTableView(
         if (over) return
         turn = 1
         if (raise) unitBet = minOf(800, unitBet * 2)
+        replaySteps.add(ReplayStep(
+            0,
+            if (raise) ReplayCodec.ACTION_RAISE else ReplayCodec.ACTION_CALL,
+            if (raise) unitBet else if (looked[0]) 1 else 0
+        ))
         val cost = if (looked[0]) unitBet * 2 else unitBet
         bets[0] += cost; pot += cost
         SoundFx.chip()
@@ -547,9 +564,10 @@ class ZjhTableView(
         handler.removeCallbacksAndMessages(null)
         aiToken++
         folded[0] = true; over = true; turn = -1
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_FOLD, 0))
         renderAll()
         SoundFx.lose()
-        onGameOver(false, "你选择了弃牌止损。", -bets[0])
+        finishWithReplay(false, "你选择了弃牌止损。", -bets[0])
     }
 
     /** 点击「⚔️ 比牌」：两名未弃牌对手时弹窗指定 1v1 目标，仅剩一名则直接比牌。 */
@@ -617,6 +635,7 @@ class ZjhTableView(
         val cmp = ZjhRules.compareHands(hands[seatA], hands[seatB])
         val winner = if (cmp >= 0) seatA else seatB
         val loser = if (cmp >= 0) seatB else seatA
+        replaySteps.add(ReplayStep(seatA, ReplayCodec.ACTION_COMPARE, seatB + 1))
         folded[loser] = true
         val wEv = ZjhRules.eval(hands[winner])
         val lEv = ZjhRules.eval(hands[loser])
@@ -627,14 +646,14 @@ class ZjhTableView(
         if (folded[0]) {
             over = true; turn = -1
             renderAll()
-            onGameOver(false, "${tvLog.text}\n你比牌落败，止损离场。", -bets[0])
+            finishWithReplay(false, "${tvLog.text}\n你比牌落败，止损离场。", -bets[0])
             return
         }
         if ((0..2).count { !folded[it] } == 1) {
             over = true; turn = -1
             renderAll()
             SoundFx.win()
-            onGameOver(true, "${tvLog.text}\n你独揽奖池！", pot - bets[0])
+            finishWithReplay(true, "${tvLog.text}\n你独揽奖池！", pot - bets[0])
             return
         }
         round++
@@ -681,6 +700,7 @@ class ZjhTableView(
         when (dec.action) {
             ZjhAiAction.FOLD -> {
                 folded[seat] = true
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_FOLD, 0))
                 SoundFx.lose()
                 tvLog.text = "$name 弃牌（${dec.note}）"
                 renderAll()
@@ -688,6 +708,8 @@ class ZjhTableView(
             }
             ZjhAiAction.LOOK_AND_CALL -> {
                 looked[seat] = true
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_LOOK, 0))
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_CALL, 1))
                 val cost = unitBet * 2
                 bets[seat] += cost; pot += cost
                 SoundFx.card()
@@ -696,6 +718,7 @@ class ZjhTableView(
                 onDone()
             }
             ZjhAiAction.CALL -> {
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_CALL, if (looked[seat]) 1 else 0))
                 val cost = if (looked[seat]) unitBet * 2 else unitBet
                 bets[seat] += cost; pot += cost
                 SoundFx.chip()
@@ -706,6 +729,7 @@ class ZjhTableView(
             ZjhAiAction.RAISE -> {
                 val next = minOf(800, unitBet * 2)
                 unitBet = next
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_RAISE, next))
                 val cost = if (looked[seat]) next * 2 else next
                 bets[seat] += cost; pot += cost
                 SoundFx.chip()
@@ -728,10 +752,10 @@ class ZjhTableView(
         renderAll()
         if (alive[0] == 0) {
             SoundFx.win()
-            onGameOver(true, "对手全部弃牌，你独揽奖池！", pot - bets[0])
+            finishWithReplay(true, "对手全部弃牌，你独揽奖池！", pot - bets[0])
         } else {
             SoundFx.lose()
-            onGameOver(false, "你已弃牌，本局结束。", -bets[0])
+            finishWithReplay(false, "你已弃牌，本局结束。", -bets[0])
         }
     }
 
@@ -742,16 +766,17 @@ class ZjhTableView(
         renderAll()
         if (allOppFolded) {
             SoundFx.win()
-            onGameOver(true, "对手全部弃牌，你独揽奖池！", pot - bets[0])
+            finishWithReplay(true, "对手全部弃牌，你独揽奖池！", pot - bets[0])
             return
         }
         val evals = (0..2).map { ZjhRules.eval(hands[it]) }
         val winSeat = ZjhRules.resolveShowdown(hands.toList(), folded)
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_SHOWDOWN, winSeat))
         val won = winSeat == 0
         val delta = if (won) pot - bets[0] else -bets[0]
         if (won) SoundFx.win() else SoundFx.lose()
         val desc = "你【${evals[0].name}】 vs ${seatName(1)}【${evals[1].name}】 vs ${seatName(2)}【${evals[2].name}】\n${seatName(winSeat)} 获胜！"
-        onGameOver(won, desc, delta)
+        finishWithReplay(won, desc, delta)
     }
 
     // ---------------- 联机：客户端请求 / 房主权威推进与快照 ----------------
@@ -838,6 +863,7 @@ class ZjhTableView(
             "look" -> {
                 if (looked[seat]) return
                 looked[seat] = true
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_LOOK, 0))
                 SoundFx.card()
                 tvLog.text = if (seat == 0) "你查看了手牌：${ZjhRules.eval(hands[seat]).name}" else "$name 查看了手牌"
                 renderAll()
@@ -846,7 +872,15 @@ class ZjhTableView(
             "call", "raise", "look_and_call" -> {
                 if (turn != seat) return
                 if (op == "raise") unitBet = minOf(800, unitBet * 2)
-                if (op == "look_and_call") looked[seat] = true
+                if (op == "look_and_call") {
+                    looked[seat] = true
+                    replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_LOOK, 0))
+                }
+                replaySteps.add(ReplayStep(
+                    seat,
+                    if (op == "raise") ReplayCodec.ACTION_RAISE else ReplayCodec.ACTION_CALL,
+                    if (op == "raise") unitBet else if (looked[seat]) 1 else 0
+                ))
                 val cost = if (looked[seat]) unitBet * 2 else unitBet
                 bets[seat] += cost; pot += cost
                 SoundFx.chip()
@@ -861,6 +895,7 @@ class ZjhTableView(
             "fold" -> {
                 if (turn != seat) return
                 folded[seat] = true
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_FOLD, 0))
                 SoundFx.lose()
                 tvLog.text = aiNote?.let { "$name 弃牌（$it）" }
                     ?: if (seat == 0) "你选择了弃牌止损。" else "$name 弃牌"
@@ -877,6 +912,7 @@ class ZjhTableView(
                 val cmp = ZjhRules.compareHands(hands[seat], hands[target])
                 val winner = if (cmp >= 0) seat else target
                 val loser = if (cmp >= 0) target else seat
+                replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_COMPARE, target + 1))
                 folded[loser] = true
                 val wEv = ZjhRules.eval(hands[winner])
                 val lEv = ZjhRules.eval(hands[loser])
@@ -964,6 +1000,7 @@ class ZjhTableView(
         for (i in 0..2) looked[i] = true
         val alive = (0..2).filter { !folded[it] }
         val winSeat = if (alive.size == 1) alive[0] else ZjhRules.resolveShowdown(hands.toList(), folded)
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_SHOWDOWN, winSeat))
         val evals = (0..2).map { ZjhRules.eval(hands[it]) }
         val desc = "你【${evals[0].name}】 vs ${seatName(1)}【${evals[1].name}】 vs ${seatName(2)}【${evals[2].name}】\n${seatName(winSeat)} 获胜！"
         finishOnlineGame(winSeat, desc)
@@ -980,7 +1017,7 @@ class ZjhTableView(
         renderAll()
         val won = winner == 0
         if (won) SoundFx.win() else SoundFx.lose()
-        onGameOver(won, desc, if (won) pot - bets[0] else -bets[0])
+        finishWithReplay(won, desc, if (won) pot - bets[0] else -bets[0])
         broadcastDealSnapshot()
     }
 
@@ -1042,7 +1079,7 @@ class ZjhTableView(
             }
             val delta = if (won) pot - bets[0] else -bets[0]
             if (won) SoundFx.win() else SoundFx.lose()
-            onGameOver(won, desc, delta)
+            finishWithReplay(won, desc, delta)
         }
     }
 

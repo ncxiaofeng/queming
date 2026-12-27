@@ -700,6 +700,8 @@ class CardTableView(
     private val cardCounterBar = LinearLayout(context)
     private lateinit var btnAutoPlay: TextView
     private lateinit var btnCounter: TextView
+    /** 本局轻量牌谱步进流（仅终局写入 .qmr，不参与任何玩法/联机/存档协议） */
+    private val replaySteps = mutableListOf<ReplayStep>()
     private val tvLeftBubble = TextView(context)
     private val tvRightBubble = TextView(context)
     private val tvBottomBubble = TextView(context)
@@ -779,7 +781,7 @@ class CardTableView(
                 minimumHeight = 0
             }
 
-        // 1. Commercial Top Bar: [🏠] [🔊] [底牌 3张] [模式/倍率/癞子] --- [📊 记牌] [🤖 托管] [💬] [重发]
+        // 1. Commercial Top Bar: [🏠] [🔊] [❓] [底牌 3张] [模式/倍率/癞子] --- [📊 记牌] [🤖 托管] [💬] [重发]
         val topBar = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val btnHome = compactBtn("🏠", "dark", 11f) { onBackLobby() }
         btnMute.apply {
@@ -825,6 +827,9 @@ class CardTableView(
 
         topBar.addView(btnHome)
         topBar.addView(btnMute, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
+        topBar.addView(compactBtn("❓", "dark", 11f) {
+            GameTutorialUi.showModeTutorial(context, mode)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
         topBar.addView(dipaiBox, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(6) })
         topBar.addView(tvMode, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(6) })
         topBar.addView(tvMult, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = context.dp(4) })
@@ -1091,6 +1096,7 @@ class CardTableView(
         mode = modeId
         btnMute.text = if (SoundFx.muted) "🔇" else "🔊"
         selectedIds.clear()
+        replaySteps.clear()
         flow.reset() // 随机决定首叫席位，重置叫分/加倍全部状态
         lastBidScore = 0
         lastCombo = null; lastPlayer = -1; passCount = 0
@@ -1325,6 +1331,7 @@ class CardTableView(
     /** 客户端仅发送叫分请求，由房主权威结算并广播完整快照（含地主绝对席位与底牌归属）。 */
     private fun requestBid(score: Int) {
         if (phase != "bidding" || isDealing || turn != 0) return
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_BID, score))
         onSendGameAction(JSONObject().apply {
             put("action", "card_bid_req")
             put("seat", OnlineSeatMapper.localToHost(0, isHost(), 3))
@@ -1337,6 +1344,7 @@ class CardTableView(
     /** 客户端仅发送加倍请求，由房主权威结算并广播。 */
     private fun requestDouble(factor: Int) {
         if (phase != "doubling" || turn != 0) return
+        replaySteps.add(ReplayStep(0, ReplayCodec.ACTION_DOUBLE, factor))
         onSendGameAction(JSONObject().apply {
             put("action", "card_double_req")
             put("seat", OnlineSeatMapper.localToHost(0, isHost(), 3))
@@ -1374,6 +1382,7 @@ class CardTableView(
             if (turn !in 0..2) return
         }
         val result = flow.applyBid(turn, score) ?: return
+        replaySteps.add(ReplayStep(result.seat, ReplayCodec.ACTION_BID, result.validScore))
         stopTurnClock()
         SoundFx.chip()
         lastBidScore = result.validScore
@@ -1407,6 +1416,7 @@ class CardTableView(
             if (turn == 1 && !fromRemote) return
         }
         val result = flow.applyDouble(turn, factor) ?: return
+        replaySteps.add(ReplayStep(turn, ReplayCodec.ACTION_DOUBLE, result.validFactor))
         stopTurnClock()
         if (result.validFactor > 1) {
             SoundFx.win()
@@ -1576,6 +1586,7 @@ class CardTableView(
         if (isOnline() && !isHost() && !fromRemote) return
         if (seat == 0) stopTurnClock()
         if (cards.isEmpty()) {
+            replaySteps.add(ReplayStep(seat, ReplayCodec.ACTION_PASS, 0))
             playedCards[seat] = null; passedFlags[seat] = true; passCount++
             if (passCount >= 2) {
                 // 两家连过开启新轮次：重置先手并清空上一轮牌桌与「不要」气泡
@@ -1587,6 +1598,15 @@ class CardTableView(
         } else {
             val isPdk = mode == "pdk-classic"
             val combo = pre ?: (if (isPdk) PdkRules.analyzeCombo(cards, hands[seat].size) else CardRules.analyzeCombo(cards, laiziRank))!!
+            replaySteps.add(ReplayStep(
+                seat,
+                ReplayCodec.ACTION_PLAY,
+                ReplayCodec.encodePlayPayload(
+                    ReplayCodec.cardComboCode(combo.type),
+                    cards.size,
+                    combo.main.toInt().coerceIn(0, 1023)
+                )
+            ))
             val ids = cards.map { it.id }.toSet()
             hands[seat].removeAll { it.id in ids }
             cards.forEach { if (it.rank in 3..17) seenCounts[it.rank]++ }
@@ -1999,6 +2019,7 @@ class CardTableView(
         }
         renderAll()
         StatsStore.recordGame(context, mode, won, multiplier, wasSpring, false, myBombsPlayed)
+        ReplayStore.save(context, mode, won, delta, desc, replaySteps)
         if (won) SoundFx.win() else SoundFx.lose()
         onGameOver(won, desc, delta)
     }

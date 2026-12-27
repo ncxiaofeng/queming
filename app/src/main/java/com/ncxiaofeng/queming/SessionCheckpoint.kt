@@ -88,6 +88,22 @@ data class ZjhCheckpoint(
     val log: String = ""
 ) : GameCheckpoint()
 
+/** 经典掼蛋 4 人 2v2 升级赛的核心牌局断点。 */
+data class GuandanCheckpoint(
+    override val schemaVersion: Int,
+    override val mode: String,
+    override val savedAtMs: Long,
+    val levelRank: Int,
+    val teamLevels: List<Int>,
+    val hands: List<List<PlayingCard>>,
+    val playedCards: List<List<PlayingCard>?>,
+    val passedFlags: List<Boolean>,
+    val finishOrder: List<Int> = emptyList(),
+    val turn: Int = 0,
+    val lastPlayer: Int = -1,
+    val phase: String = "playing"
+) : GameCheckpoint()
+
 /**
  * 纯 Kotlin 轻量 JSON 编解码器：不依赖 org.json / android.*，可在本地 JVM 单测中完整往返。
  * 任何损坏、缺字段、版本不兼容或未知玩法的输入都安全返回 null，绝不抛出未捕获异常。
@@ -96,11 +112,13 @@ object SessionCheckpointCodec {
     private const val TYPE_CARD = "card"
     private const val TYPE_MAHJONG = "mahjong"
     private const val TYPE_ZJH = "zjh"
+    private const val TYPE_GUANDAN = "guandan"
     private const val MAX_DEPTH = 64
 
     private val CARD_MODES = setOf("ddz-classic", "ddz-laizi", "ddz-noshuffle", "pdk-classic")
     private val MAHJONG_MODES = setOf("mj-sichuan", "mj-guangdong", "mj-hongzhong")
     private val ZJH_MODES = setOf("zjh-classic")
+    private val GUANDAN_MODES = setOf("gd-classic")
 
     private class BadJson(message: String = "invalid checkpoint json") : Exception(message)
 
@@ -126,6 +144,10 @@ object SessionCheckpointCodec {
                 in ZJH_MODES -> {
                     if (declaredType != null && declaredType != TYPE_ZJH) null
                     else decodeZjh(root, version, mode, savedAtMs)
+                }
+                in GUANDAN_MODES -> {
+                    if (declaredType != null && declaredType != TYPE_GUANDAN) null
+                    else decodeGuandan(root, version, mode, savedAtMs)
                 }
                 else -> null
             }
@@ -208,6 +230,21 @@ object SessionCheckpointCodec {
             "unitBet" to unitBet,
             "round" to round,
             "log" to log
+        )
+        is GuandanCheckpoint -> linkedMapOf(
+            "schemaVersion" to schemaVersion,
+            "mode" to mode,
+            "savedAtMs" to savedAtMs,
+            "type" to TYPE_GUANDAN,
+            "levelRank" to levelRank,
+            "teamLevels" to teamLevels,
+            "hands" to hands.map { seat -> seat.map(::cardMap) },
+            "playedCards" to playedCards.map { seat -> seat?.map(::cardMap) },
+            "passedFlags" to passedFlags,
+            "finishOrder" to finishOrder,
+            "turn" to turn,
+            "lastPlayer" to lastPlayer,
+            "phase" to phase
         )
     }
 
@@ -348,6 +385,39 @@ object SessionCheckpointCodec {
             unitBet = root.reqInt("unitBet"),
             round = root.reqInt("round"),
             log = root.optStr("log") ?: ""
+        )
+    }
+
+    private fun decodeGuandan(
+        root: Map<String, Any?>, version: Int, mode: String, savedAtMs: Long
+    ): GuandanCheckpoint {
+        val teamLevels = root.req("teamLevels").asArr().ints()
+        requireExactly(2, teamLevels.size, "teamLevels")
+        val hands = root.req("hands").asArr().map { it.asArr().cards() }
+        requireExactly(4, hands.size, "hands")
+        val playedCards = root.req("playedCards").asArr().map { seat ->
+            if (seat == null) null else seat.asArr().cards()
+        }
+        requireExactly(4, playedCards.size, "playedCards")
+        val passedFlags = root.req("passedFlags").asArr().bools()
+        requireExactly(4, passedFlags.size, "passedFlags")
+        val finishOrder = root.opt("finishOrder")?.asArr()?.ints() ?: emptyList()
+        if (finishOrder.size > 3 || finishOrder.any { it !in 0..3 } || finishOrder.toSet().size != finishOrder.size) {
+            throw BadJson("bad finishOrder")
+        }
+        return GuandanCheckpoint(
+            schemaVersion = version,
+            mode = mode,
+            savedAtMs = savedAtMs,
+            levelRank = root.reqInt("levelRank"),
+            teamLevels = teamLevels,
+            hands = hands,
+            playedCards = playedCards,
+            passedFlags = passedFlags,
+            finishOrder = finishOrder,
+            turn = root.optInt("turn") ?: 0,
+            lastPlayer = root.optInt("lastPlayer") ?: -1,
+            phase = root.optStr("phase") ?: "playing"
         )
     }
 
